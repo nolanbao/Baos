@@ -14,4 +14,17 @@ void kprintf(const char *fmt, ...);
 /* 从键盘读取一行输入到 buf(最多 size-1 个字符 + '\0'),支持退格与回显 */
 char *kgets(char *buf, size_t size);
 
+/* x86 端口 I/O */
+static inline UINT8 inb(UINT16 port)
+{
+    UINT8 v;
+    __asm__ volatile ("inb %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
+static inline void outb(UINT8 val, UINT16 port)
+{
+    __asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
+}
+
 #endif /* BAOS_KERNEL_IO_H */

@@ -2,6 +2,7 @@
 #include "../boot/boot_info.h"
 #include "io.h"
 #include "mm.h"
+#include "timer.h"
 
 /* ---------------------------------------------------------------
  * baos kernel —— 独立运行阶段(UEFI Boot Services 已关闭)
@@ -94,6 +95,14 @@ void kmain(kernel_params_t *params)
     kprintf("input> ");
     if (kgets(line, sizeof(line))) {
         kprintf("you typed: %s\n", line);
+    }
+
+    /* ==================== 4. PIT 时钟中断测试 ==================== */
+    timer_init(params);
+    for (int i = 0; i < 5; i++) {
+        timer_sleep_ms(1000);
+        kprintf("PIT tick: %lu (%lu ms)\n",
+                (uint64_t)timer_ticks(), (uint64_t)timer_uptime_ms());
     }
 
     for (;;) __asm__ volatile ("cli; hlt");

@@ -152,18 +152,6 @@ void kprintf(const char *fmt, ...)
 #define KBD_STATUS_PORT  0x64
 #define KBD_CMD_PORT     0x64
 
-static inline UINT8 inb(UINT16 port)
-{
-    UINT8 v;
-    __asm__ volatile ("inb %1, %0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-
-static inline void outb(UINT8 val, UINT16 port)
-{
-    __asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
-}
-
 static void kbd_wait_ibf(void)
 {
     for (int i = 0; i < 100000; i++) {

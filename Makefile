@@ -42,10 +42,10 @@ build/boot.o: src/boot/boot.c src/boot/boot_info.h
 build/setup.o: src/boot/setup.c src/boot/boot_info.h
 	$(CEFI) -c src/boot/setup.c -o build/setup.o
 
-build/kernel.elf: build/kernel.o build/io.o build/mm.o build/entry.o src/kernel/kernel.ld
-	ld $(KLDFLAGS) build/entry.o build/kernel.o build/io.o build/mm.o -o build/kernel.elf
+build/kernel.elf: build/kernel.o build/io.o build/mm.o build/timer.o build/entry.o src/kernel/kernel.ld
+	ld $(KLDFLAGS) build/entry.o build/kernel.o build/io.o build/mm.o build/timer.o -o build/kernel.elf
 
-build/kernel.o: src/kernel/kernel.c src/kernel/io.h src/kernel/mm.h src/boot/boot_info.h
+build/kernel.o: src/kernel/kernel.c src/kernel/io.h src/kernel/mm.h src/kernel/timer.h src/boot/boot_info.h
 	gcc $(KCFLAGS) -c src/kernel/kernel.c -o build/kernel.o
 
 build/io.o: src/kernel/io.c src/kernel/io.h src/kernel/font8x8.h src/boot/boot_info.h
@@ -53,6 +53,9 @@ build/io.o: src/kernel/io.c src/kernel/io.h src/kernel/font8x8.h src/boot/boot_i
 
 build/mm.o: src/kernel/mm.c src/kernel/mm.h src/boot/boot_info.h
 	gcc $(KCFLAGS) -c src/kernel/mm.c -o build/mm.o
+
+build/timer.o: src/kernel/timer.c src/kernel/timer.h src/kernel/io.h src/boot/boot_info.h
+	gcc $(KCFLAGS) -c src/kernel/timer.c -o build/timer.o
 
 build/entry.o: src/kernel/entry.S
 	gcc -c src/kernel/entry.S -o build/entry.o
