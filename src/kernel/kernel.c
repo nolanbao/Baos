@@ -90,5 +90,11 @@ void kmain(kernel_params_t *params)
             (((uintptr_t)p1 & 15) == 0) ? "16B" : "bad",
             stress ? "OK" : "FAIL");
 
+    char line[128];
+    kprintf("input> ");
+    if (kgets(line, sizeof(line))) {
+        kprintf("you typed: %s\n", line);
+    }
+
     for (;;) __asm__ volatile ("cli; hlt");
 }

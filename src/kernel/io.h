@@ -2,6 +2,7 @@
 #define BAOS_KERNEL_IO_H
 
 #include <stdint.h>
+#include <stddef.h>
 #include "../boot/boot_info.h"
 
 /* 根据交接参数初始化 GOP 帧缓冲控制台(清屏并复位光标) */
@@ -9,5 +10,8 @@ void io_init(const kernel_params_t *params);
 
 /* 内核格式化输出:支持 %s %c %d %u %x %lx %lu %% */
 void kprintf(const char *fmt, ...);
+
+/* 从键盘读取一行输入到 buf(最多 size-1 个字符 + '\0'),支持退格与回显 */
+char *kgets(char *buf, size_t size);
 
 #endif /* BAOS_KERNEL_IO_H */
