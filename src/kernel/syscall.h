@@ -4,7 +4,14 @@
 #include <stdint.h>
 #include "../boot/boot_info.h"
 
+#define SYS_POWER_OFF   0U          /* rax = 0: 立即断电(ACPI S5, 无参数) */
 #define SYS_WRITE       1U          /* rax = 1: 内存写入(类似 memcpy) */
+#define SYS_MALLOC      2U          /* rax = 2: 分配内存(rdi=大小, rsi=RWX权限) */
+
+/* malloc 的 rsi 权限位 */
+#define PROT_READ       1U          /* R = 1 */
+#define PROT_WRITE      2U          /* W = 2 */
+#define PROT_EXEC       4U          /* X = 4 */
 #define SYSCALL_VECTOR  0x80        /* int 0x80 系统调用入口向量       */
 
 void     syscall_init(const kernel_params_t *params);

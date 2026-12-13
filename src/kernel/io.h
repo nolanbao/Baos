@@ -32,4 +32,9 @@ static inline void outb(UINT8 val, UINT16 port)
     __asm__ volatile ("outb %0, %1" : : "a"(val), "Nd"(port));
 }
 
+static inline void outw(UINT16 val, UINT16 port)
+{
+    __asm__ volatile ("outw %0, %1" : : "a"(val), "Nd"(port));
+}
+
 #endif /* BAOS_KERNEL_IO_H */

@@ -1,6 +1,6 @@
 # Baos
 
-Baos is a toy x86-64 UEFI operating system written from scratch in C and a tiny bit of GNU assembly. It boots through OVMF/UEFI using **gnu-efi**, hands hardware information from a boot loader to a setup stage, switches to its own GDT/IDT/TSS and 4-level page tables, exits UEFI boot services, and jumps to a freestanding kernel with an `int 0x80` syscall interface (`SYS_WRITE`), a GOP framebuffer console (`kprintf`/`kgets`), a kernel heap (`kmalloc`/`kfree`), and a 100 Hz PIT timer.
+Baos is a toy x86-64 UEFI operating system written from scratch in C and a tiny bit of GNU assembly. It boots through OVMF/UEFI using **gnu-efi**, hands hardware information from a boot loader to a setup stage, switches to its own GDT/IDT/TSS and 4-level page tables, exits UEFI boot services, and jumps to a freestanding kernel with an `int 0x80` syscall interface (`SYS_POWER_OFF`, `SYS_WRITE`, `SYS_MALLOC`), an interactive syscall shell, a GOP framebuffer console (`kprintf`/`kgets`), a syscall-backed kernel heap (`kmalloc`), and a 100 Hz PIT timer.
 
 > **Recommended build environment:** Ubuntu 24.04 (x86-64). Other distributions may have different gnu-efi / OVMF paths or linker behavior.
 
@@ -30,9 +30,13 @@ flowchart LR
 3. **Kernel (`kernel.elf`)**
    - Freestanding x86-64 (`-ffreestanding -mno-red-zone -mgeneral-regs-only`), linked at `0x400000` with `R E` and `RW` segments on separate 4 KB pages.
    - `kernel_entry` clears FS/GS and enters `kmain`.
-   - **Syscalls (`syscall.c`)**: Installs a DPL=3 64-bit interrupt gate at vector `0x80` (`isr_syscall`). Calling convention: `RAX` = syscall number, `RDI`/`RSI`/`RDX` = arguments, return value in `RAX`. Implements syscall `1` (`SYS_WRITE`): renders to the framebuffer console when `RDI` targets the console buffer, otherwise copies `RDX` bytes from `RSI` to `RDI` (`memcpy`-like).
+   - **Syscalls (`syscall.c`)**: Installs a DPL=3 64-bit interrupt gate at vector `0x80` (`isr_syscall`). Calling convention: `RAX` = syscall number, `RDI`/`RSI`/`RDX` = arguments, return value in `RAX`.
+     - `0` (`SYS_POWER_OFF`): parses the ACPI RSDP → XSDT/RSDT → FADT (`PM1a_CNT_BLK`) and scans DSDT AML for `\_S5_` (`SLP_TYPa`), then writes the SLP_TYP/SLP_EN bits to enter ACPI S5 power-off.
+     - `1` (`SYS_WRITE`): renders to the framebuffer console when `RDI` targets the console buffer, otherwise copies `RDX` bytes from `RSI` to `RDI` (`memcpy`-like).
+     - `2` (`SYS_MALLOC`): allocates 4 KB-aligned physical pages (`RDI` = size, `RSI` = RWX bits `R=1, W=2, X=4`). Splits 2 MB identity-map huge pages into 4 KB page tables on demand, sets PTE `RW`/`NX` bits (enabling `EFER.NXE`), and returns the base address (or `0` on failure).
+   - **Syscall Shell (`shell.c`)**: Interactive `syscall>` prompt accepting `<rax> <rdi> <rsi> <rdx>` in decimal or `0x` hex (quoted strings for `write`, defaults missing args to `0`, `exit` to quit).
    - **Console & Keyboard (`io.c`)**: 2x-scaled 8x8 ASCII GOP framebuffer console (`kprintf` formats into a buffer and outputs via `SYS_WRITE`), plus polling i8042 PS/2 keyboard input (`kgets`, US Set 1 scancodes with Shift/backspace support).
-   - **Heap (`mm.c`)**: Boundary-tag free-list allocator (`kmalloc`/`kfree`) over 4 GB `EfiConventionalMemory` regions from the final UEFI memory map.
+   - **Memory (`mm.c`)**: Registers 4 GB `EfiConventionalMemory` regions from the final UEFI memory map and backs `SYS_MALLOC` (allocating downward, skipping loader regions and the kernel stack). `kmalloc(size)` invokes `SYS_MALLOC(RW)` directly via inline-assembly `int $0x80`; `kfree` is currently a no-op until a `SYS_FREE` syscall is added.
    - **Timer (`timer.c`)**: Remaps the 8259A PIC to `0x20~0x2F`, configures the IOAPIC pin 0 redirection for 8259 delivery, installs IDT interrupt gates, and starts the 8254 PIT at 100 Hz (`timer_ticks` / `timer_uptime_ms` / `timer_sleep_ms`).
 
 ---
@@ -47,10 +51,11 @@ src/
 │   └── boot_info.h     # Shared boot_info_t & kernel_params_t ABI (UEFI + freestanding)
 └── kernel/
     ├── entry.S         # Kernel entry stub & interrupt stubs (isr_irq0/isr_irq1/isr_default/isr_syscall)
-    ├── kernel.c        # kmain: CPU state self-check, heap, keyboard, syscall, and timer tests
-    ├── syscall.c / syscall.h # int 0x80 syscall gate, dispatcher, and SYS_WRITE (console / memory copy)
+    ├── kernel.c        # kmain: CPU state self-check, heap, keyboard, syscall shell, and timer tests
+    ├── syscall.c / syscall.h # int 0x80 gate, dispatcher, SYS_POWER_OFF (ACPI S5), SYS_WRITE, SYS_MALLOC (RWX)
+    ├── shell.c / shell.h # Interactive syscall shell (<rax> <rdi> <rsi> <rdx>)
     ├── io.c / io.h     # GOP framebuffer console (kprintf via SYS_WRITE), i8042 keyboard (kgets), port I/O
-    ├── mm.c / mm.h     # Boundary-tag kernel heap allocator (kmalloc / kfree)
+    ├── mm.c / mm.h     # Physical page allocator + syscall-backed kmalloc (SYS_MALLOC via int 0x80)
     ├── timer.c / timer.h # 8254 PIT (100 Hz), 8259A PIC / IOAPIC, IDT gates, sleep/ticks
     ├── font8x8.h       # 8x8 ASCII bitmap font (0x20..0x7E)
     └── kernel.ld       # Freestanding kernel linker script (base 0x400000)
@@ -88,7 +93,7 @@ Inside QEMU you should see:
 
 1. Serial/debugcon-style boot log on the UEFI console (`baos boot` → `jumping to setup`).
 2. Setup log (`baos setup`: ELF loaded, GDT/IDT/TSS addresses, `switching CR3`).
-3. White 2x text rendered at the top-left of the graphical framebuffer starting with **`Hello!`**, followed by CPU state, heap self-test, an interactive `input>` prompt (type a line and press Enter), a `syscall write` self-test, and 100 Hz `PIT tick` updates every second.
+3. White 2x text rendered at the top-left of the graphical framebuffer starting with **`Hello!`**, followed by CPU state, heap self-test, an interactive `input>` prompt (type a line and press Enter), a `syscall write` self-test, an interactive **`syscall>` shell** (e.g. `1 "hello baos"`, `2 4096 3`, `0` to power off, or `exit` for 100 Hz `PIT tick` updates).
 
 ---
 

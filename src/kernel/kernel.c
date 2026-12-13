@@ -4,6 +4,7 @@
 #include "mm.h"
 #include "timer.h"
 #include "syscall.h"
+#include "shell.h"
 
 /* ---------------------------------------------------------------
  * baos kernel —— 独立运行阶段(UEFI Boot Services 已关闭)
@@ -93,12 +94,6 @@ void kmain(kernel_params_t *params)
             (((uintptr_t)p1 & 15) == 0) ? "16B" : "bad",
             stress ? "OK" : "FAIL");
 
-    char line[128];
-    kprintf("input> ");
-    if (kgets(line, sizeof(line))) {
-        kprintf("you typed: %s\n", line);
-    }
-
     /* ==================== 4. 系统调用测试(int 0x80) ==================== */
     static char sys_src[] = "hello from syscall write!";
     char        sys_dst[64] = {0};
@@ -115,7 +110,10 @@ void kmain(kernel_params_t *params)
     sys_dst[written] = '\0';
     kprintf("syscall write: ret=%lu, dst=\"%s\"\n", written, sys_dst);
 
-    /* ==================== 5. PIT 时钟中断测试 ==================== */
+    /* ==================== 5. 系统调用 Shell ==================== */
+    shell_run();
+
+    /* ==================== 6. PIT 时钟中断测试 ==================== */
     timer_init(params);
     for (int i = 0;; i++) {
         timer_sleep_ms(1000);
