@@ -2,15 +2,21 @@ CEFI = gcc -I/usr/include/efi -fno-stack-protector -fpic -fshort-wchar -mno-red-
 LEFI = ld -nostdlib -znocombreloc -T /usr/lib/elf_x86_64_efi.lds -shared -Bsymbolic /usr/lib/crt0-efi-x86_64.o
 MEFI = objcopy -j .text -j .sdata -j .data -j .dynamic -j .dynsym -j .rel -j .rela -j .reloc --target=efi-app-x86_64
 
-build/baos.iso: build/BOOTX64.EFI build/SETUP.EFI
+# 内核: freestanding x86-64,无栈保护/无 SIMD/无 red zone
+KCFLAGS = -DBAOS_KERNEL -ffreestanding -fno-stack-protector -fno-builtin -mno-red-zone -mgeneral-regs-only -O2 -Wall
+KLDFLAGS = -nostdlib -T src/kernel/kernel.ld
+
+build/baos.iso: build/BOOTX64.EFI build/SETUP.EFI build/kernel.elf
 	dd if=/dev/zero of=build/efi.img bs=1M count=10
 	mkfs.vfat build/efi.img
 	mmd -i build/efi.img ::/EFI
 	mmd -i build/efi.img ::/EFI/BOOT
 	mcopy -i build/efi.img build/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
 	mcopy -i build/efi.img build/SETUP.EFI ::/EFI/BOOT/setup.efi
+	mcopy -i build/efi.img build/kernel.elf ::/kernel.elf
 	mkdir -p build/iso_root/EFI/BOOT
 	cp build/efi.img build/iso_root/efi.img
+	cp build/kernel.elf build/iso_root/kernel.elf
 	xorriso -as mkisofs \
 		-o build/baos.iso \
 		-e efi.img \
@@ -35,6 +41,15 @@ build/boot.o: src/boot/boot.c src/boot/boot_info.h
 
 build/setup.o: src/boot/setup.c src/boot/boot_info.h
 	$(CEFI) -c src/boot/setup.c -o build/setup.o
+
+build/kernel.elf: build/kernel.o build/entry.o src/kernel/kernel.ld
+	ld $(KLDFLAGS) build/entry.o build/kernel.o -o build/kernel.elf
+
+build/kernel.o: src/kernel/kernel.c src/kernel/font8x8.h src/boot/boot_info.h
+	gcc $(KCFLAGS) -c src/kernel/kernel.c -o build/kernel.o
+
+build/entry.o: src/kernel/entry.S
+	gcc -c src/kernel/entry.S -o build/entry.o
 
 clean:
 	rm -rf build/*

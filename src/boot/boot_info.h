@@ -1,6 +1,20 @@
 #ifndef BAOS_BOOT_INFO_H
 #define BAOS_BOOT_INFO_H
 
+/* 同时被 UEFI 应用(efi.h)与 freestanding 内核使用:
+ * 在 UEFI 侧复用固件类型,在内核侧映射到 C 标准定宽类型 */
+#ifdef BAOS_KERNEL
+#include <stdint.h>
+typedef uint8_t   UINT8;
+typedef uint16_t  UINT16;
+typedef uint32_t  UINT32;
+typedef uint64_t  UINT64;
+typedef uint16_t  CHAR16;
+typedef uintptr_t UINTN;
+typedef uint8_t   BOOLEAN;
+#define VOID      void
+#endif
+
 /* ---------------------------------------------------------------
  * boot_info —— BOOTX64.EFI 收集后交给 setup.efi 的硬件情报包
  * 传递方式:boot 侧写入子镜像 LoadedImage->LoadOptions
@@ -66,5 +80,51 @@ typedef struct {
     /* ---- 尾哨兵 ---- */
     UINT32  magic_end;                  /* == BOOT_INFO_MAGIC           */
 } boot_info_t;
+
+/* ---------------------------------------------------------------
+ * kernel_params —— Setup 阶段建立好环境后交给 Kernel 的参数包
+ * 与 boot_info 不同:这是 ExitBootServices 之后的"新世界"状态
+ * --------------------------------------------------------------- */
+#define KERNEL_PARAMS_MAGIC 0x00BA05C0  /* "BAOS SETUP" */
+
+typedef struct {
+    /* ---- 哨兵 ---- */
+    UINT64  magic;                      /* == KERNEL_PARAMS_MAGIC       */
+
+    /* ---- 段与中断 ---- */
+    UINT64  gdt_base;
+    UINT16  gdt_limit;
+    UINT64  idt_base;
+    UINT16  idt_limit;
+    UINT16  tss_selector;               /* 继承固件 GDT 后追加的 TSS 选择子 */
+    UINT64  kernel_stack_top;           /* 内核 TSS.rsp0 / 入口初始栈   */
+
+    /* ---- 分页 ---- */
+    UINT64  pml4_phys;                  /* 写入 CR3 的值                */
+
+    /* ---- 内存布局(ExitBootServices 前的最终快照) ---- */
+    UINT64  mmap_phys;                  /* EFI_MEMORY_DESCRIPTOR 数组   */
+    UINT64  mmap_size;                  /* 字节数                       */
+    UINT64  mmap_desc_size;
+    UINT64  mmap_entries;
+    UINT64  mmap_key;
+    UINT64  mmap_desc_ver;
+    UINT64  usable_ram_bytes;           /* EfiConventionalMemory 总和   */
+
+    /* ---- 固件表与显示(原样转交,供驱动/解析器使用) ---- */
+    UINT64  rsdp;
+    UINT64  fb_base;
+    UINT64  fb_size;
+    UINT32  fb_width;
+    UINT32  fb_height;
+    UINT32  fb_pitch;
+    UINT32  fb_bpp;
+
+    /* ---- 内核映像 ---- */
+    UINT64  kernel_entry;               /* 虚拟地址(= 物理地址,恒等映射)*/
+} kernel_params_t;
+
+/* 内核入口:SysV ABI,参数在 RDI 中;要求内核在 16 字节对齐栈上运行 */
+typedef void (*kernel_entry_t)(kernel_params_t *params);
 
 #endif /* BAOS_BOOT_INFO_H */
