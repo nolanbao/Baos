@@ -3,6 +3,7 @@
 #include "io.h"
 #include "mm.h"
 #include "timer.h"
+#include "syscall.h"
 
 /* ---------------------------------------------------------------
  * baos kernel —— 独立运行阶段(UEFI Boot Services 已关闭)
@@ -44,6 +45,7 @@ void kmain(kernel_params_t *params)
     }
 
     io_init(params);
+    syscall_init(params);
 
     kprintf("Hello!\n");
     kprintf("baos kernel started (UEFI Boot Services exited).\n");
@@ -97,9 +99,25 @@ void kmain(kernel_params_t *params)
         kprintf("you typed: %s\n", line);
     }
 
-    /* ==================== 4. PIT 时钟中断测试 ==================== */
+    /* ==================== 4. 系统调用测试(int 0x80) ==================== */
+    static char sys_src[] = "hello from syscall write!";
+    char        sys_dst[64] = {0};
+    uint64_t    written;
+    __asm__ volatile (
+        "int $0x80"
+        : "=a"(written)
+        : "a"((uint64_t)SYS_WRITE),
+          "D"((uint64_t)sys_dst),
+          "S"((uint64_t)sys_src),
+          "d"((uint64_t)(sizeof(sys_src) - 1))
+        : "memory"
+    );
+    sys_dst[written] = '\0';
+    kprintf("syscall write: ret=%lu, dst=\"%s\"\n", written, sys_dst);
+
+    /* ==================== 5. PIT 时钟中断测试 ==================== */
     timer_init(params);
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0;; i++) {
         timer_sleep_ms(1000);
         kprintf("PIT tick: %lu (%lu ms)\n",
                 (uint64_t)timer_ticks(), (uint64_t)timer_uptime_ms());

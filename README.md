@@ -1,6 +1,6 @@
 # Baos
 
-Baos is a toy x86-64 UEFI operating system written from scratch in C and a tiny bit of GNU assembly. It boots through OVMF/UEFI using **gnu-efi**, hands hardware information from a boot loader to a setup stage, switches to its own GDT/IDT/TSS and 4-level page tables, exits UEFI boot services, and jumps to a freestanding kernel with a GOP framebuffer console (`kprintf`/`kgets`), a kernel heap (`kmalloc`/`kfree`), and a 100 Hz PIT timer.
+Baos is a toy x86-64 UEFI operating system written from scratch in C and a tiny bit of GNU assembly. It boots through OVMF/UEFI using **gnu-efi**, hands hardware information from a boot loader to a setup stage, switches to its own GDT/IDT/TSS and 4-level page tables, exits UEFI boot services, and jumps to a freestanding kernel with an `int 0x80` syscall interface (`SYS_WRITE`), a GOP framebuffer console (`kprintf`/`kgets`), a kernel heap (`kmalloc`/`kfree`), and a 100 Hz PIT timer.
 
 > **Recommended build environment:** Ubuntu 24.04 (x86-64). Other distributions may have different gnu-efi / OVMF paths or linker behavior.
 
@@ -30,7 +30,8 @@ flowchart LR
 3. **Kernel (`kernel.elf`)**
    - Freestanding x86-64 (`-ffreestanding -mno-red-zone -mgeneral-regs-only`), linked at `0x400000` with `R E` and `RW` segments on separate 4 KB pages.
    - `kernel_entry` clears FS/GS and enters `kmain`.
-   - **Console & Keyboard (`io.c`)**: 2x-scaled 8x8 ASCII GOP framebuffer console (`kprintf`), plus polling i8042 PS/2 keyboard input (`kgets`, US Set 1 scancodes with Shift/backspace support).
+   - **Syscalls (`syscall.c`)**: Installs a DPL=3 64-bit interrupt gate at vector `0x80` (`isr_syscall`). Calling convention: `RAX` = syscall number, `RDI`/`RSI`/`RDX` = arguments, return value in `RAX`. Implements syscall `1` (`SYS_WRITE`): renders to the framebuffer console when `RDI` targets the console buffer, otherwise copies `RDX` bytes from `RSI` to `RDI` (`memcpy`-like).
+   - **Console & Keyboard (`io.c`)**: 2x-scaled 8x8 ASCII GOP framebuffer console (`kprintf` formats into a buffer and outputs via `SYS_WRITE`), plus polling i8042 PS/2 keyboard input (`kgets`, US Set 1 scancodes with Shift/backspace support).
    - **Heap (`mm.c`)**: Boundary-tag free-list allocator (`kmalloc`/`kfree`) over 4 GB `EfiConventionalMemory` regions from the final UEFI memory map.
    - **Timer (`timer.c`)**: Remaps the 8259A PIC to `0x20~0x2F`, configures the IOAPIC pin 0 redirection for 8259 delivery, installs IDT interrupt gates, and starts the 8254 PIT at 100 Hz (`timer_ticks` / `timer_uptime_ms` / `timer_sleep_ms`).
 
@@ -45,9 +46,10 @@ src/
 │   ├── setup.c         # UEFI setup (SETUP.EFI): ELF loader, GDT/IDT/TSS, paging, ExitBootServices
 │   └── boot_info.h     # Shared boot_info_t & kernel_params_t ABI (UEFI + freestanding)
 └── kernel/
-    ├── entry.S         # Kernel entry stub & interrupt stubs (isr_irq0/isr_irq1/isr_default)
-    ├── kernel.c        # kmain: CPU state self-check, heap, keyboard, and timer tests
-    ├── io.c / io.h     # GOP framebuffer console (kprintf), i8042 keyboard (kgets), port I/O
+    ├── entry.S         # Kernel entry stub & interrupt stubs (isr_irq0/isr_irq1/isr_default/isr_syscall)
+    ├── kernel.c        # kmain: CPU state self-check, heap, keyboard, syscall, and timer tests
+    ├── syscall.c / syscall.h # int 0x80 syscall gate, dispatcher, and SYS_WRITE (console / memory copy)
+    ├── io.c / io.h     # GOP framebuffer console (kprintf via SYS_WRITE), i8042 keyboard (kgets), port I/O
     ├── mm.c / mm.h     # Boundary-tag kernel heap allocator (kmalloc / kfree)
     ├── timer.c / timer.h # 8254 PIT (100 Hz), 8259A PIC / IOAPIC, IDT gates, sleep/ticks
     ├── font8x8.h       # 8x8 ASCII bitmap font (0x20..0x7E)
@@ -86,7 +88,7 @@ Inside QEMU you should see:
 
 1. Serial/debugcon-style boot log on the UEFI console (`baos boot` → `jumping to setup`).
 2. Setup log (`baos setup`: ELF loaded, GDT/IDT/TSS addresses, `switching CR3`).
-3. White 2x text rendered at the top-left of the graphical framebuffer starting with **`Hello!`**, followed by CPU state, heap self-test, an interactive `input>` prompt (type a line and press Enter), and 100 Hz `PIT tick` updates every second.
+3. White 2x text rendered at the top-left of the graphical framebuffer starting with **`Hello!`**, followed by CPU state, heap self-test, an interactive `input>` prompt (type a line and press Enter), a `syscall write` self-test, and 100 Hz `PIT tick` updates every second.
 
 ---
 

@@ -1,5 +1,6 @@
 #include "io.h"
 #include "font8x8.h"
+#include "syscall.h"
 
 /* ---------------------------------------------------------------
  * baos kernel —— 帧缓冲控制台与 kprintf
@@ -8,8 +9,38 @@
 static UINT32 *g_fb;
 static UINT32 g_width, g_height, g_pitch_px;
 static UINT32 g_x, g_y;
+static char g_console_buf[512];
 
 static void kbd_init(void);
+static void fb_write(const char *buf, uint64_t len);
+
+void *io_console_buf(void)
+{
+    return g_console_buf;
+}
+
+uint64_t io_console_write(const void *src, uint64_t len)
+{
+    if (!src) return (uint64_t)-1;
+    fb_write((const char *)src, len);
+    return len;
+}
+
+/* 通过系统调用 1 (SYS_WRITE) 将 len 字节的字符输出到帧缓冲控制台 */
+static uint64_t kwrite(const void *src, uint64_t len)
+{
+    uint64_t ret;
+    __asm__ volatile (
+        "int $0x80"
+        : "=a"(ret)
+        : "a"((uint64_t)SYS_WRITE),
+          "D"(io_console_buf()),
+          "S"((uint64_t)src),
+          "d"(len)
+        : "memory"
+    );
+    return ret;
+}
 
 void io_init(const kernel_params_t *params)
 {
@@ -90,10 +121,10 @@ static void fb_putchar(char c)
     }
 }
 
-static void fb_puts(const char *s)
+static void fb_write(const char *buf, uint64_t len)
 {
-    while (*s) {
-        fb_putchar(*s++);
+    for (uint64_t i = 0; i < len; i++) {
+        fb_putchar(buf[i]);
     }
 }
 
@@ -121,30 +152,77 @@ void kprintf(const char *fmt, ...)
 {
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
-    char buf[24];
+    char buf[512];
+    size_t len = 0;
 
     for (const char *p = fmt; *p; p++) {
         if (*p != '%') {
-            char ch[2] = {*p, 0};
-            fb_puts(ch);
+            buf[len++] = *p;
             continue;
         }
         p++;
+        char tmp[24];
+        const char *s = NULL;
+        char ch[2] = {0, 0};
         switch (*p) {
-        case 's': fb_puts(__builtin_va_arg(ap, const char *)); break;
-        case 'c': { char ch[2] = {(char)__builtin_va_arg(ap, int), 0}; fb_puts(ch); break; }
-        case 'd': u64_to_dec(__builtin_va_arg(ap, int), buf); fb_puts(buf); break;
-        case 'u': u64_to_dec(__builtin_va_arg(ap, unsigned int), buf); fb_puts(buf); break;
-        case 'l':
-            if (p[1] == 'x') { p++; buf[0]='0'; buf[1]='x'; u64_to_hex(__builtin_va_arg(ap, uint64_t), buf+2); fb_puts(buf); }
-            else             { u64_to_dec(__builtin_va_arg(ap, uint64_t), buf); fb_puts(buf); }
+        case 's':
+            s = __builtin_va_arg(ap, const char *);
+            if (!s) s = "(null)";
             break;
-        case 'x': buf[0]='0'; buf[1]='x'; u64_to_hex(__builtin_va_arg(ap, uint64_t), buf+2); fb_puts(buf); break;
-        case '%': fb_puts("%"); break;
-        default:  fb_puts("%"); fb_puts((char[]){*p, 0}); break;
+        case 'c':
+            ch[0] = (char)__builtin_va_arg(ap, int);
+            s = ch;
+            break;
+        case 'd': {
+            int v = __builtin_va_arg(ap, int);
+            if (v < 0) {
+                buf[len++] = '-';
+                u64_to_dec((uint64_t)(-(int64_t)v), tmp);
+            } else {
+                u64_to_dec((uint64_t)v, tmp);
+            }
+            s = tmp;
+            break;
+        }
+        case 'u':
+            u64_to_dec(__builtin_va_arg(ap, unsigned int), tmp);
+            s = tmp;
+            break;
+        case 'l':
+            if (p[1] == 'x') {
+                p++;
+                tmp[0] = '0'; tmp[1] = 'x';
+                u64_to_hex(__builtin_va_arg(ap, uint64_t), tmp + 2);
+            } else {
+                u64_to_dec(__builtin_va_arg(ap, uint64_t), tmp);
+            }
+            s = tmp;
+            break;
+        case 'x':
+            tmp[0] = '0'; tmp[1] = 'x';
+            u64_to_hex(__builtin_va_arg(ap, uint64_t), tmp + 2);
+            s = tmp;
+            break;
+        case '%':
+            ch[0] = '%';
+            s = ch;
+            break;
+        default:
+            ch[0] = '%';
+            ch[1] = *p;
+            if (!*p) ch[1] = '\0';
+            s = ch;
+            break;
+        }
+        if (s) {
+            while (*s && len < sizeof(buf) - 1) buf[len++] = *s++;
         }
     }
+    buf[len] = '\0';
     __builtin_va_end(ap);
+
+    /* 格式化后的整段文本统一走系统调用 1 输出 */
+    kwrite(buf, len);
 }
 
 /* ==================== 键盘输入(i8042 轮询) ==================== */
@@ -236,13 +314,13 @@ char *kgets(char *buf, size_t size)
     for (;;) {
         char c = kbd_getchar();
         if (c == '\n' || c == '\r') {
-            fb_putchar('\n');
+            kwrite(&c, 1);
             break;
         }
         if (c == '\b') {
             if (len > 0) {
                 len--;
-                fb_putchar('\b');
+                kwrite(&c, 1);
             }
             continue;
         }
@@ -251,7 +329,7 @@ char *kgets(char *buf, size_t size)
         if (len + 1 >= size)
             continue;               /* 缓冲区已满,丢弃多余按键 */
         buf[len++] = c;
-        fb_putchar(c);
+        kwrite(&c, 1);
     }
     buf[len] = '\0';
     return buf;

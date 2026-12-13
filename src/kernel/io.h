@@ -14,6 +14,11 @@ void kprintf(const char *fmt, ...);
 /* 从键盘读取一行输入到 buf(最多 size-1 个字符 + '\0'),支持退格与回显 */
 char *kgets(char *buf, size_t size);
 
+/* 控制台系统调用接口:io_console_buf() 返回控制台缓冲区地址,
+ * 向该地址调用 SYS_WRITE 会将源数据渲染到 GOP 帧缓冲 */
+void       *io_console_buf(void);
+uint64_t    io_console_write(const void *src, uint64_t len);
+
 /* x86 端口 I/O */
 static inline UINT8 inb(UINT16 port)
 {

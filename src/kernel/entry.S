@@ -45,4 +45,36 @@ ISR_STUB isr_irq0, 0x20
 ISR_STUB isr_irq1, 0x21
 ISR_STUB isr_default, 0xFF
 
+/* ---------------------------------------------------------------
+ * 系统调用入口(int 0x80):
+ *   rax=调用号, rdi/rsi/rdx=参数; 保留 rax 作为返回值, 恢复其余寄存器
+ * --------------------------------------------------------------- */
+.globl isr_syscall
+.type isr_syscall, @function
+isr_syscall:
+    push %rdi
+    push %rsi
+    push %rdx
+    push %rcx
+    push %r8
+    push %r9
+    push %r10
+    push %r11
+    /* rax 已是系统调用号(第 1 个参数),rdi/rsi/rdx 后移为第 2/3/4 个参数 */
+    mov %rdx, %rcx
+    mov %rsi, %rdx
+    mov %rdi, %rsi
+    mov %rax, %rdi
+    call syscall_dispatch
+    pop %r11
+    pop %r10
+    pop %r9
+    pop %r8
+    pop %rcx
+    pop %rdx
+    pop %rsi
+    pop %rdi
+    iretq
+.size isr_syscall, . - isr_syscall
+
 .section .note.GNU-stack,"",@progbits
