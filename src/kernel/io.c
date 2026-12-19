@@ -21,7 +21,7 @@ void *io_console_buf(void)
 
 uint64_t io_console_write(const void *src, uint64_t len)
 {
-    if (!src) return (uint64_t)-1;
+    if (!src) return 0;
     fb_write((const char *)src, len);
     return len;
 }

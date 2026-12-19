@@ -222,7 +222,7 @@ static uint64_t sys_write(uint64_t dst, uint64_t src, uint64_t len)
     if (dst == (uint64_t)io_console_buf()) {
         return io_console_write((const void *)src, len);
     }
-    if (!dst || !src) return (uint64_t)-1;
+    if (!dst || !src) return 0;
 
     uint64_t written = len;
     if (len > 0) {
@@ -243,7 +243,8 @@ static uint64_t sys_write(uint64_t dst, uint64_t src, uint64_t len)
  *   权限位 bit0=R(1), bit1=W(2), bit2=X(4);遵循 W^X,禁止同时 W+X。
  *   返回恒等映射基址,失败返回 0。
  * free(rdi=基址):
- *   仅接受 SYS_MALLOC 返回的首地址;成功返回 0,失败返回 -1。
+ *   仅接受 SYS_MALLOC 返回的首地址;成功返回释放的页数,失败返回 0。
+ * 所有系统调用统一约定:失败返回 0。
  * --------------------------------------------------------------- */
 #define PTE_PRESENT     0x01ULL
 #define PTE_RW          0x02ULL
@@ -357,7 +358,7 @@ static uint64_t sys_malloc(uint64_t size, uint64_t prot)
 
 static uint64_t sys_free(uint64_t addr)
 {
-    if (addr == 0 || (addr & 4095ULL) != 0) return (uint64_t)-1;
+    if (addr == 0 || (addr & 4095ULL) != 0) return 0;
 
     uint64_t slot = MAX_ALLOCATIONS;
     for (uint64_t i = 0; i < MAX_ALLOCATIONS; i++) {
@@ -366,7 +367,7 @@ static uint64_t sys_free(uint64_t addr)
             break;
         }
     }
-    if (slot == MAX_ALLOCATIONS) return (uint64_t)-1;   /* 非分配首地址或重复释放 */
+    if (slot == MAX_ALLOCATIONS) return 0;              /* 非分配首地址或重复释放 */
 
     uint64_t pages = g_allocs[slot].pages;
     g_allocs[slot].pages = 0;                           /* 先摘除记录,防止重入 */
@@ -380,7 +381,7 @@ static uint64_t sys_free(uint64_t addr)
         }
     }
     mm_free_pages(addr, (size_t)pages);
-    return 0;
+    return pages;                                       /* 成功返回释放的页数 */
 }
 
 uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t arg3)
@@ -395,7 +396,7 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
     case SYS_FREE:
         return sys_free(arg1);
     default:
-        return (uint64_t)-1;        /* 未知系统调用 */
+        return 0;                   /* 未知系统调用,统一失败返回 0 */
     }
 }
 
