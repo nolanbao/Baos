@@ -75,7 +75,7 @@ void shell_run(void)
     char *argv[4];
     static char default_msg[] = "hello from syscall shell!";
 
-    kprintf("syscall shell: format '<rax> <rdi> <rsi> <rdx>' (0=poweroff, 1=write, 2=malloc, exit=quit)\n");
+    kprintf("syscall shell: format '<rax> <rdi> <rsi> <rdx>' (0=poweroff, 1=write, 2=malloc, 3=free, exit=quit)\n");
 
     for (;;) {
         kprintf("syscall> ");
@@ -172,6 +172,8 @@ void shell_run(void)
                 console_puts("\n", 1);
             } else if (args[0] == SYS_MALLOC) {
                 kprintf("malloc(%lu, %lu) = %lx\n", args[1], args[2], ret);
+            } else if (args[0] == SYS_FREE) {
+                kprintf("free(%lx) = %lu\n", args[1], ret);
             } else {
                 kprintf("ret=%lu (0x%lx)\n", ret, ret);
             }

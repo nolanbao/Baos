@@ -6,7 +6,8 @@
 
 #define SYS_POWER_OFF   0U          /* rax = 0: 立即断电(ACPI S5, 无参数) */
 #define SYS_WRITE       1U          /* rax = 1: 内存写入(类似 memcpy) */
-#define SYS_MALLOC      2U          /* rax = 2: 分配内存(rdi=大小, rsi=RWX权限) */
+#define SYS_MALLOC      2U          /* rax = 2: 分配内存(rdi=大小, rsi=RWX权限, 禁止 W+X) */
+#define SYS_FREE        3U          /* rax = 3: 释放内存(rdi=malloc 返回的首地址) */
 
 /* malloc 的 rsi 权限位 */
 #define PROT_READ       1U          /* R = 1 */

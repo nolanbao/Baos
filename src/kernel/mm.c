@@ -2,22 +2,23 @@
 #include "syscall.h"
 
 /* ---------------------------------------------------------------
- * baos kernel —— 物理页分配器 + 基于系统调用 2 的内核堆
+ * baos kernel —— 物理页分配器 + 基于系统调用的内核堆
  *
  * 内存来源:
  *   只接管最终内存图中 4GB 恒等映射内的 EfiConventionalMemory(7)。
  *   EfiLoaderCode/Data(1/2) 存放 params/mmap/GDT/Setup 镜像,
  *   EfiBootServicesData(4) 存放当前页表/TSS/内核栈,均不接管。
  *
- * 内核堆(kmalloc):
- *   直接通过内联汇编 int 0x80 调用 SYS_MALLOC(PROT_READ | PROT_WRITE)
- *   分配 4KB 对齐的物理页(天然满足 16 字节对齐),不再维护独立的堆元数据。
+ * 空闲页管理:
+ *   以按地址升序排列的空闲区间数组管理,分配时从高端向下切分,
+ *   释放时插回并合并相邻区间,供 SYS_MALLOC / SYS_FREE 复用。
+ *
+ * 内核堆(kmalloc/kfree):
+ *   通过内联汇编 int 0x80 调用 SYS_MALLOC(RW) / SYS_FREE,
+ *   分配 4KB 对齐的物理页(天然满足 16 字节对齐),不维护独立的堆元数据。
  * --------------------------------------------------------------- */
 
-#define EFI_LOADER_CODE           1
-#define EFI_LOADER_DATA           2
 #define EFI_CONVENTIONAL_MEMORY   7
-
 #define IDENTITY_MAP_LIMIT        0x100000000ULL   /* 4 GB */
 
 typedef struct {
@@ -29,45 +30,18 @@ typedef struct {
     UINT64  attr;
 } efi_mem_desc_t;
 
-static const kernel_params_t *g_mm_params;
-
-/* 4GB 恒等映射内的空闲物理段,按地址升序登记 */
-#define MM_MAX_REGIONS  32
+/* 4GB 恒等映射内的空闲物理区间,始终按 start 升序且无相邻重叠 */
+#define MM_MAX_REGIONS  64
 typedef struct {
     UINT64 start;
-    UINT64 top;             /* 当前空闲上界(不含),向下分配 */
+    UINT64 end;             /* 空闲区间右端(不含) */
 } mm_region_t;
 
 static mm_region_t            g_regions[MM_MAX_REGIONS];
 static UINT64                 g_region_count;
 
-static int range_overlaps_loader(const kernel_params_t *kp, UINT64 start, UINT64 end)
-{
-    /* EfiLoaderCode/Data 段(含 params、最终内存图、GDT、Setup 镜像) */
-    for (UINT64 i = 0; i < kp->mmap_entries; i++) {
-        const efi_mem_desc_t *md = (const efi_mem_desc_t *)
-            (kp->mmap_phys + i * kp->mmap_desc_size);
-        if (md->type != EFI_LOADER_CODE && md->type != EFI_LOADER_DATA)
-            continue;
-        UINT64 ms = md->phys_start;
-        UINT64 me = ms + md->num_pages * 4096ULL;
-        if (ms >= IDENTITY_MAP_LIMIT) continue;
-        if (me > IDENTITY_MAP_LIMIT) me = IDENTITY_MAP_LIMIT;
-        if (start < me && end > ms) return 1;
-    }
-
-    /* 当前正在运行的内核栈(kernel_stack_top 向下 32KB) */
-    if (kp->kernel_stack_top >= 32 * 1024) {
-        UINT64 s = kp->kernel_stack_top - 32 * 1024;
-        UINT64 e = kp->kernel_stack_top + 4096;
-        if (start < e && end > s) return 1;
-    }
-    return 0;
-}
-
 void mm_init(const kernel_params_t *params)
 {
-    g_mm_params     = params;
     g_region_count  = 0;
 
     /* 登记 4GB 恒等映射内的空闲段,供 syscall 2 从高端向下分配物理页 */
@@ -84,27 +58,57 @@ void mm_init(const kernel_params_t *params)
         if (start >= end) continue;
 
         g_regions[g_region_count].start = start;
-        g_regions[g_region_count].top   = end;
+        g_regions[g_region_count].end   = end;
         g_region_count++;
     }
 }
 
+/* 释放一段连续物理页:插入升序空闲区间表,并合并前后相邻区间 */
+void mm_free_pages(uint64_t start, size_t pages)
+{
+    if (g_region_count == 0 || pages == 0 || (start & 4095ULL) != 0) return;
+    UINT64 end = start + (UINT64)pages * 4096ULL;
+    if (end <= start) return;
+
+    UINT64 i = 0;
+    while (i < g_region_count && g_regions[i].end < start) i++;
+    if (i > 0 && g_regions[i - 1].end == start) {
+        i--;
+        start = g_regions[i].start;
+    }
+    while (i < g_region_count && g_regions[i].start <= end) {
+        if (g_regions[i].start > end) break;
+        if (g_regions[i].end > end) end = g_regions[i].end;
+        for (UINT64 j = i + 1; j < g_region_count; j++)
+            g_regions[j - 1] = g_regions[j];
+        g_region_count--;
+    }
+
+    if (g_region_count >= MM_MAX_REGIONS) return;
+    for (UINT64 j = g_region_count; j > i; j--)
+        g_regions[j] = g_regions[j - 1];
+    g_regions[i].start = start;
+    g_regions[i].end   = end;
+    g_region_count++;
+}
+
 uint64_t mm_alloc_pages(size_t pages)
 {
-    const kernel_params_t *kp = g_mm_params;
-    if (!kp || pages == 0) return 0;
+    if (g_region_count == 0 || pages == 0) return 0;
     UINT64 bytes = (UINT64)pages * 4096ULL;
 
-    /* 优先从最高的段向下分配 */
+    /* 优先从最高的空闲区间向下分配 */
     for (UINT64 i = g_region_count; i > 0; i--) {
         mm_region_t *r = &g_regions[i - 1];
-        if (r->top - r->start < bytes) continue;
+        if (r->end - r->start < bytes) continue;
 
-        UINT64 cand = (r->top - bytes) & ~4095ULL;
-        if (cand < r->start) continue;
-        if (range_overlaps_loader(kp, cand, r->top)) continue;
-
-        r->top = cand;
+        UINT64 cand = (r->end - bytes) & ~4095ULL;
+        r->end = cand;
+        if (r->start == r->end) {
+            for (UINT64 j = i; j < g_region_count; j++)
+                g_regions[j - 1] = g_regions[j];
+            g_region_count--;
+        }
         return cand;
     }
     return 0;
@@ -125,8 +129,16 @@ void *kmalloc(size_t size)
     return (void *)(uintptr_t)ret;
 }
 
-/* SYS_MALLOC 分配的物理页暂无回收系统调用,重复释放/空指针均安全忽略 */
+/* 内核内存释放:内联汇编调用系统调用 3(SYS_FREE) */
 void kfree(void *ptr)
 {
-    (void)ptr;
+    uint64_t ret;
+    __asm__ volatile (
+        "int $0x80"
+        : "=a"(ret)
+        : "a"((uint64_t)SYS_FREE),
+          "D"((uint64_t)ptr)
+        : "memory"
+    );
+    (void)ret;
 }

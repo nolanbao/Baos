@@ -237,17 +237,28 @@ static uint64_t sys_write(uint64_t dst, uint64_t src, uint64_t len)
 }
 
 /* ---------------------------------------------------------------
- * 系统调用 2: malloc —— 按 RWX 权限分配 4KB 页对齐的内存
+ * 系统调用 2 / 3: malloc / free —— 按权限分配与回收 4KB 页对齐的内存
  *
- *   rdi = 分配字节数(按 4KB 向上取整)
- *   rsi = 权限位: bit0=R(1), bit1=W(2), bit2=X(4)
- *   返回: 分配到的虚拟地址(恒等映射),失败返回 0
+ * malloc(rdi=字节数, rsi=权限):
+ *   权限位 bit0=R(1), bit1=W(2), bit2=X(4);遵循 W^X,禁止同时 W+X。
+ *   返回恒等映射基址,失败返回 0。
+ * free(rdi=基址):
+ *   仅接受 SYS_MALLOC 返回的首地址;成功返回 0,失败返回 -1。
  * --------------------------------------------------------------- */
 #define PTE_PRESENT     0x01ULL
 #define PTE_RW          0x02ULL
 #define PTE_PS          0x80ULL
 #define PTE_NX          (1ULL << 63)
 #define PTE_ADDR_MASK   0x000FFFFFFFFFF000ULL
+
+#define MAX_ALLOCATIONS 256
+
+typedef struct {
+    uint64_t start;
+    uint64_t pages;
+} page_alloc_t;
+
+static page_alloc_t g_allocs[MAX_ALLOCATIONS];
 
 static uint64_t read_cr3(void)
 {
@@ -304,6 +315,8 @@ static uint64_t sys_malloc(uint64_t size, uint64_t prot)
 {
     if (size == 0 || prot == 0 || prot > (PROT_READ | PROT_WRITE | PROT_EXEC))
         return 0;
+    if ((prot & PROT_WRITE) && (prot & PROT_EXEC))
+        return 0;                   /* W^X: 可写页不可同时可执行 */
 
     /* 开启 EFER.NXE(bit 11),使页表 NX 位生效 */
     uint32_t lo, hi;
@@ -314,7 +327,15 @@ static uint64_t sys_malloc(uint64_t size, uint64_t prot)
     }
 
     uint64_t pages = (size + 4095ULL) / 4096ULL;
-    uint64_t phys  = mm_alloc_pages(pages);
+    if (pages == 0 || size > 0x100000000ULL - 4096ULL) return 0;
+
+    uint64_t slot = MAX_ALLOCATIONS;
+    for (uint64_t i = 0; i < MAX_ALLOCATIONS; i++) {
+        if (g_allocs[i].pages == 0) { slot = i; break; }
+    }
+    if (slot == MAX_ALLOCATIONS) return 0;
+
+    uint64_t phys = mm_alloc_pages((size_t)pages);
     if (!phys) return 0;
 
     uint64_t pte_flags = PTE_PRESENT;
@@ -328,7 +349,38 @@ static uint64_t sys_malloc(uint64_t size, uint64_t prot)
         *pte = (va & PTE_ADDR_MASK) | pte_flags;
         __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
     }
+
+    g_allocs[slot].start = phys;
+    g_allocs[slot].pages = pages;
     return phys;
+}
+
+static uint64_t sys_free(uint64_t addr)
+{
+    if (addr == 0 || (addr & 4095ULL) != 0) return (uint64_t)-1;
+
+    uint64_t slot = MAX_ALLOCATIONS;
+    for (uint64_t i = 0; i < MAX_ALLOCATIONS; i++) {
+        if (g_allocs[i].pages != 0 && g_allocs[i].start == addr) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == MAX_ALLOCATIONS) return (uint64_t)-1;   /* 非分配首地址或重复释放 */
+
+    uint64_t pages = g_allocs[slot].pages;
+    g_allocs[slot].pages = 0;                           /* 先摘除记录,防止重入 */
+
+    for (uint64_t i = 0; i < pages; i++) {
+        uint64_t va = addr + i * 4096ULL;
+        uint64_t *pte = split_large_page(va);
+        if (pte) {
+            *pte = 0;                                   /* Present=0,触发访问时 #PF */
+            __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
+        }
+    }
+    mm_free_pages(addr, (size_t)pages);
+    return 0;
 }
 
 uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t arg3)
@@ -340,6 +392,8 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
         return sys_write(arg1, arg2, arg3);
     case SYS_MALLOC:
         return sys_malloc(arg1, arg2);
+    case SYS_FREE:
+        return sys_free(arg1);
     default:
         return (uint64_t)-1;        /* 未知系统调用 */
     }
@@ -347,6 +401,7 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
 
 void syscall_init(const kernel_params_t *params)
 {
+    for (uint64_t i = 0; i < MAX_ALLOCATIONS; i++) g_allocs[i].pages = 0;
     syscall_set_gate(SYSCALL_VECTOR, isr_syscall);
     acpi_init_poweroff(params ? params->rsdp : 0);
 }

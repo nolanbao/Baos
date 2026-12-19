@@ -73,10 +73,10 @@ void kmain(kernel_params_t *params)
     for (int i = 0; i < 100; i++) ((UINT8 *)p1)[i] = (UINT8)(i * 7);
     for (int i = 0; i < 100; i++) if (((UINT8 *)p1)[i] != (UINT8)(i * 7)) ok = 0;
 
-    kfree(p2);          /* 释放中间块 */
+    kfree(p2);          /* 释放中间块,供后续分配复用 */
     void *p4 = kmalloc(1024);
     ok = ok && (p4 != NULL);
-    kfree(p4);          /* 触发前后相邻空闲块合并 */
+    kfree(p4);
     kfree(p1);
     kfree(p3);
     kfree(p1);          /* 重复释放应被安全忽略 */
@@ -88,6 +88,9 @@ void kmain(kernel_params_t *params)
         if (!arr[i]) stress = 0;
     }
     for (int i = 0; i < 64; i++) kfree(arr[i]);
+    void *reused = kmalloc(32);     /* 验证 SYS_FREE 回收的物理页可被复用 */
+    ok = ok && (reused != NULL);
+    kfree(reused);
 
     kprintf("Heap  = %s (p1=%lx, align=%s, stress=%s)\n",
             ok ? "OK" : "FAIL", (uint64_t)(uintptr_t)p1,
