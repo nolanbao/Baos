@@ -1,9 +1,9 @@
 #include <stdint.h>
 #include "../boot/boot_info.h"
-#include "io.h"
-#include "mm.h"
-#include "timer.h"
-#include "syscall.h"
+#include "io/io.h"
+#include "mm/mm.h"
+#include "timer/timer.h"
+#include "syscall/syscall.h"
 #include "shell.h"
 
 /* ---------------------------------------------------------------

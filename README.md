@@ -30,15 +30,15 @@ flowchart LR
 3. **Kernel (`kernel.elf`)**
    - Freestanding x86-64 (`-ffreestanding -mno-red-zone -mgeneral-regs-only`), linked at `0x400000` with `R E` and `RW` segments on separate 4 KB pages.
    - `kernel_entry` clears FS/GS and enters `kmain`.
-   - **Syscalls (`syscall.c`)**: Installs a DPL=3 64-bit interrupt gate at vector `0x80` (`isr_syscall`). Calling convention: `RAX` = syscall number, `RDI`/`RSI`/`RDX` = arguments, return value in `RAX`.
+   - **Syscalls (`syscall/syscall.c`)**: Installs a DPL=3 64-bit interrupt gate at vector `0x80` (`isr_syscall`). Calling convention: `RAX` = syscall number, `RDI`/`RSI`/`RDX` = arguments, return value in `RAX`.
      - `0` (`SYS_POWER_OFF`): parses the ACPI RSDP → XSDT/RSDT → FADT (`PM1a_CNT_BLK`) and scans DSDT AML for `\_S5_` (`SLP_TYPa`), then writes the SLP_TYP/SLP_EN bits to enter ACPI S5 power-off.
      - `1` (`SYS_WRITE`): renders to the framebuffer console when `RDI` targets the console buffer, otherwise copies `RDX` bytes from `RSI` to `RDI` (`memcpy`-like).
      - `2` (`SYS_MALLOC`): allocates 4 KB-aligned physical pages (`RDI` = size, `RSI` = RWX bits `R=1, W=2, X=4`, enforcing W^X so `W+X` is rejected). Splits 2 MB identity-map huge pages into 4 KB page tables on demand, sets PTE `RW`/`NX` bits (enabling `EFER.NXE`), and returns the base address (or `0` on failure).
      - `3` (`SYS_FREE`): frees pages previously allocated by `SYS_MALLOC` (`RDI` = base address), clears their PTEs, flushes the TLB, and merges the physical pages back into the free pool. Returns the number of pages freed, or `0` for invalid/already-freed addresses. All syscalls use a uniform convention: any failure returns `0`.
    - **Syscall Shell (`shell.c`)**: Interactive `syscall>` prompt accepting `<rax> <rdi> <rsi> <rdx>` in decimal or `0x` hex (quoted strings for `write`, defaults missing args to `0`, `exit` to quit).
-   - **Console & Keyboard (`io.c`)**: 2x-scaled 8x8 ASCII GOP framebuffer console (`kprintf` formats into a buffer and outputs via `SYS_WRITE`), plus polling i8042 PS/2 keyboard input (`kgets`, US Set 1 scancodes with Shift/backspace support).
-   - **Memory (`mm.c`)**: Tracks 4 GB `EfiConventionalMemory` free extents from the final UEFI memory map, allocating downward and coalescing adjacent ranges on `SYS_FREE`. Both `kmalloc(size)` and `kfree(ptr)` invoke `SYS_MALLOC(RW)` / `SYS_FREE` directly via inline-assembly `int $0x80`.
-   - **Timer (`timer.c`)**: Remaps the 8259A PIC to `0x20~0x2F`, configures the IOAPIC pin 0 redirection for 8259 delivery, installs IDT interrupt gates, and starts the 8254 PIT at 100 Hz (`timer_ticks` / `timer_uptime_ms` / `timer_sleep_ms`).
+   - **Console & Keyboard (`io/io.c`)**: 2x-scaled 8x8 ASCII GOP framebuffer console (`kprintf` formats into a buffer and outputs via `SYS_WRITE`), plus polling i8042 PS/2 keyboard input (`kgets`, US Set 1 scancodes with Shift/backspace support).
+   - **Memory (`mm/mm.c`)**: Tracks 4 GB `EfiConventionalMemory` free extents from the final UEFI memory map, allocating downward and coalescing adjacent ranges on `SYS_FREE`. Both `kmalloc(size)` and `kfree(ptr)` invoke `SYS_MALLOC(RW)` / `SYS_FREE` directly via inline-assembly `int $0x80`.
+   - **Timer (`timer/timer.c`)**: Remaps the 8259A PIC to `0x20~0x2F`, configures the IOAPIC pin 0 redirection for 8259 delivery, installs IDT interrupt gates, and starts the 8254 PIT at 100 Hz (`timer_ticks` / `timer_uptime_ms` / `timer_sleep_ms`).
 
 ---
 
@@ -53,12 +53,16 @@ src/
 └── kernel/
     ├── entry.S         # Kernel entry stub & interrupt stubs (isr_irq0/isr_irq1/isr_default/isr_syscall)
     ├── kernel.c        # kmain: CPU state self-check, heap, keyboard, syscall shell, and timer tests
-    ├── syscall.c / syscall.h # int 0x80 gate, dispatcher, SYS_POWER_OFF (ACPI S5), SYS_WRITE, SYS_MALLOC (W^X), SYS_FREE
+    ├── syscall/
+    │   ├── syscall.c / syscall.h # int 0x80 gate, dispatcher, SYS_POWER_OFF (ACPI S5), SYS_WRITE, SYS_MALLOC (W^X), SYS_FREE
     ├── shell.c / shell.h # Interactive syscall shell (<rax> <rdi> <rsi> <rdx>)
-    ├── io.c / io.h     # GOP framebuffer console (kprintf via SYS_WRITE), i8042 keyboard (kgets), port I/O
-    ├── mm.c / mm.h     # Physical page extent allocator + syscall-backed kmalloc/kfree
-    ├── timer.c / timer.h # 8254 PIT (100 Hz), 8259A PIC / IOAPIC, IDT gates, sleep/ticks
-    ├── font8x8.h       # 8x8 ASCII bitmap font (0x20..0x7E)
+    ├── io/
+    │   ├── io.c / io.h # GOP framebuffer console (kprintf via SYS_WRITE), i8042 keyboard (kgets), port I/O
+    │   └── font8x8.h   # 8x8 ASCII bitmap font (0x20..0x7E)
+    ├── mm/
+    │   ├── mm.c / mm.h # Physical page extent allocator + syscall-backed kmalloc/kfree
+    ├── timer/
+    │   ├── timer.c / timer.h # 8254 PIT (100 Hz), 8259A PIC / IOAPIC, IDT gates, sleep/ticks
     └── kernel.ld       # Freestanding kernel linker script (base 0x400000)
 Makefile                # Builds EFI apps, freestanding kernel, FAT ESP, and ISO
 ```

@@ -2,7 +2,7 @@
 #define BAOS_KERNEL_TIMER_H
 
 #include <stdint.h>
-#include "../boot/boot_info.h"
+#include "../../boot/boot_info.h"
 
 #define PIT_HZ          100U        /* PIT 时钟中断频率(100 Hz = 10 ms/次) */
 

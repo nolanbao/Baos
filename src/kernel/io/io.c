@@ -1,6 +1,6 @@
 #include "io.h"
 #include "font8x8.h"
-#include "syscall.h"
+#include "../syscall/syscall.h"
 
 /* ---------------------------------------------------------------
  * baos kernel —— 帧缓冲控制台与 kprintf

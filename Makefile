@@ -45,22 +45,22 @@ build/setup.o: src/boot/setup.c src/boot/boot_info.h
 build/kernel.elf: build/kernel.o build/io.o build/mm.o build/timer.o build/syscall.o build/shell.o build/entry.o src/kernel/kernel.ld
 	ld $(KLDFLAGS) build/entry.o build/kernel.o build/io.o build/mm.o build/timer.o build/syscall.o build/shell.o -o build/kernel.elf
 
-build/kernel.o: src/kernel/kernel.c src/kernel/io.h src/kernel/mm.h src/kernel/timer.h src/boot/boot_info.h
+build/kernel.o: src/kernel/kernel.c src/kernel/io/io.h src/kernel/mm/mm.h src/kernel/timer/timer.h src/boot/boot_info.h
 	gcc $(KCFLAGS) -c src/kernel/kernel.c -o build/kernel.o
 
-build/io.o: src/kernel/io.c src/kernel/io.h src/kernel/font8x8.h src/boot/boot_info.h
-	gcc $(KCFLAGS) -c src/kernel/io.c -o build/io.o
+build/io.o: src/kernel/io/io.c src/kernel/io/io.h src/kernel/io/font8x8.h src/boot/boot_info.h
+	gcc $(KCFLAGS) -c src/kernel/io/io.c -o build/io.o
 
-build/mm.o: src/kernel/mm.c src/kernel/mm.h src/kernel/syscall.h src/boot/boot_info.h
-	gcc $(KCFLAGS) -c src/kernel/mm.c -o build/mm.o
+build/mm.o: src/kernel/mm/mm.c src/kernel/mm/mm.h src/kernel/syscall/syscall.h src/boot/boot_info.h
+	gcc $(KCFLAGS) -c src/kernel/mm/mm.c -o build/mm.o
 
-build/timer.o: src/kernel/timer.c src/kernel/timer.h src/kernel/io.h src/boot/boot_info.h
-	gcc $(KCFLAGS) -c src/kernel/timer.c -o build/timer.o
+build/timer.o: src/kernel/timer/timer.c src/kernel/timer/timer.h src/kernel/io/io.h src/boot/boot_info.h
+	gcc $(KCFLAGS) -c src/kernel/timer/timer.c -o build/timer.o
 
-build/syscall.o: src/kernel/syscall.c src/kernel/syscall.h src/kernel/io.h src/boot/boot_info.h
-	gcc $(KCFLAGS) -c src/kernel/syscall.c -o build/syscall.o
+build/syscall.o: src/kernel/syscall/syscall.c src/kernel/syscall/syscall.h src/kernel/io/io.h src/boot/boot_info.h
+	gcc $(KCFLAGS) -c src/kernel/syscall/syscall.c -o build/syscall.o
 
-build/shell.o: src/kernel/shell.c src/kernel/shell.h src/kernel/syscall.h src/kernel/io.h src/boot/boot_info.h
+build/shell.o: src/kernel/shell.c src/kernel/shell.h src/kernel/syscall/syscall.h src/kernel/io/io.h src/boot/boot_info.h
 	gcc $(KCFLAGS) -c src/kernel/shell.c -o build/shell.o
 
 build/entry.o: src/kernel/entry.S

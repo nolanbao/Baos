@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include "../boot/boot_info.h"
+#include "../../boot/boot_info.h"
 
 /* 根据最终内存图初始化物理页分配器与内核堆 */
 void mm_init(const kernel_params_t *params);

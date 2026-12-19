@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include "../boot/boot_info.h"
+#include "../../boot/boot_info.h"
 
 /* 根据交接参数初始化 GOP 帧缓冲控制台(清屏并复位光标) */
 void io_init(const kernel_params_t *params);

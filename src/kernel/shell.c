@@ -1,6 +1,6 @@
 #include "shell.h"
-#include "syscall.h"
-#include "io.h"
+#include "syscall/syscall.h"
+#include "io/io.h"
 
 /* ---------------------------------------------------------------
  * baos kernel —— 系统调用 Shell

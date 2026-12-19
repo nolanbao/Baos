@@ -1,5 +1,5 @@
 #include "mm.h"
-#include "syscall.h"
+#include "../syscall/syscall.h"
 
 /* ---------------------------------------------------------------
  * baos kernel —— 物理页分配器 + 基于系统调用的内核堆

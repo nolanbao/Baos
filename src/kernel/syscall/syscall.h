@@ -2,7 +2,7 @@
 #define BAOS_KERNEL_SYSCALL_H
 
 #include <stdint.h>
-#include "../boot/boot_info.h"
+#include "../../boot/boot_info.h"
 
 #define SYS_POWER_OFF   0U          /* rax = 0: 立即断电(ACPI S5, 无参数) */
 #define SYS_WRITE       1U          /* rax = 1: 内存写入(类似 memcpy),返回写入字节数 */

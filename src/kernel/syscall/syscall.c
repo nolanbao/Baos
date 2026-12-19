@@ -1,7 +1,7 @@
 #include "syscall.h"
-#include "io.h"
-#include "mm.h"
-#include "../boot/boot_info.h"
+#include "../io/io.h"
+#include "../mm/mm.h"
+#include "../../boot/boot_info.h"
 
 /* ---------------------------------------------------------------
  * ACPI 表结构(仅取断电所需字段)
