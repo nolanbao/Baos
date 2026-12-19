@@ -36,9 +36,9 @@ flowchart LR
      - `2` (`SYS_MALLOC`): allocates 4 KB-aligned physical pages (`RDI` = size, `RSI` = RWX bits `R=1, W=2, X=4`, enforcing W^X so `W+X` is rejected). Splits 2 MB identity-map huge pages into 4 KB page tables on demand, sets PTE `RW`/`NX` bits (enabling `EFER.NXE`), and returns the base address (or `0` on failure).
      - `3` (`SYS_FREE`): frees pages previously allocated by `SYS_MALLOC` (`RDI` = base address), clears their PTEs, flushes the TLB, and merges the physical pages back into the free pool. Returns the number of pages freed, or `0` for invalid/already-freed addresses. All syscalls use a uniform convention: any failure returns `0`.
    - **Syscall Shell (`shell.c`)**: Interactive `syscall>` prompt accepting `<rax> <rdi> <rsi> <rdx>` in decimal or `0x` hex (quoted strings for `write`, defaults missing args to `0`, `exit` to quit).
-   - **Console & Keyboard (`io/io.c`)**: 2x-scaled 8x8 ASCII GOP framebuffer console (`kprintf` formats into a buffer and outputs via `SYS_WRITE`), plus polling i8042 PS/2 keyboard input (`kgets`, US Set 1 scancodes with Shift/backspace support).
+   - **Console & Keyboard (`io/io.c`)**: 2x-scaled 8x8 ASCII GOP framebuffer console (`kprintf` formats into a buffer and outputs via `SYS_WRITE`), plus IRQ1-driven i8042 PS/2 keyboard input (US Set 1 scancodes converted directly into a ring buffer on interrupt; `kgets` reads the ring buffer, echoes/edits the line, and writes it into the caller's buffer via `SYS_WRITE`).
    - **Memory (`mm/mm.c`)**: Tracks 4 GB `EfiConventionalMemory` free extents from the final UEFI memory map, allocating downward and coalescing adjacent ranges on `SYS_FREE`. Both `kmalloc(size)` and `kfree(ptr)` invoke `SYS_MALLOC(RW)` / `SYS_FREE` directly via inline-assembly `int $0x80`.
-   - **Timer (`timer/timer.c`)**: Remaps the 8259A PIC to `0x20~0x2F`, configures the IOAPIC pin 0 redirection for 8259 delivery, installs IDT interrupt gates, and starts the 8254 PIT at 100 Hz (`timer_ticks` / `timer_uptime_ms` / `timer_sleep_ms`).
+   - **Timer (`timer/timer.c`)**: Remaps the 8259A PIC to `0x20~0x2F` (unmasking IRQ0 and IRQ1), configures the IOAPIC pin 0 redirection for 8259 delivery, installs IDT interrupt gates, dispatches IRQ1 scancodes to the keyboard ring buffer, and starts the 8254 PIT at 100 Hz (`timer_ticks` / `timer_uptime_ms` / `timer_sleep_ms`).
 
 ---
 
@@ -98,7 +98,7 @@ Inside QEMU you should see:
 
 1. Serial/debugcon-style boot log on the UEFI console (`baos boot` → `jumping to setup`).
 2. Setup log (`baos setup`: ELF loaded, GDT/IDT/TSS addresses, `switching CR3`).
-3. White 2x text rendered at the top-left of the graphical framebuffer starting with **`Hello!`**, followed by CPU state, heap self-test, an interactive `input>` prompt (type a line and press Enter), a `syscall write` self-test, an interactive **`syscall>` shell** (e.g. `1 "hello baos"`, `2 4096 3`, `0` to power off, or `exit` for 100 Hz `PIT tick` updates).
+3. White 2x text rendered at the top-left of the graphical framebuffer starting with **`Hello!`**, followed by CPU state, heap self-test, a `syscall write` self-test, and an interactive **`syscall>` shell** (e.g. `1 "hello baos"`, `2 4096 3`, `0` to power off, or `exit` for 100 Hz `PIT tick` updates).
 
 ---
 

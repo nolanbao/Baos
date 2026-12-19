@@ -3,13 +3,22 @@
 #include "../syscall/syscall.h"
 
 /* ---------------------------------------------------------------
- * baos kernel —— 帧缓冲控制台与 kprintf
+ * baos kernel —— 帧缓冲控制台、kprintf 与键盘输入缓冲
  * --------------------------------------------------------------- */
+
+#define KBD_RING_SIZE 256U
 
 static UINT32 *g_fb;
 static UINT32 g_width, g_height, g_pitch_px;
 static UINT32 g_x, g_y;
 static char g_console_buf[512];
+
+/* 键盘环形缓冲区:IRQ1 中断直接写入,kgets 消费 */
+static volatile char     g_kbd_ring[KBD_RING_SIZE];
+static volatile uint32_t g_kbd_head;
+static volatile uint32_t g_kbd_tail;
+static volatile int      g_shift_down;
+static volatile UINT8    g_last_code;
 
 static void kbd_init(void);
 static void fb_write(const char *buf, uint64_t len);
@@ -54,6 +63,11 @@ void io_init(const kernel_params_t *params)
         for (UINT32 x = 0; x < g_width; x++)
             g_fb[y * g_pitch_px + x] = 0;
 
+    /* 初始化键盘输入缓冲区:此后用户按键由 IRQ1 直接进入环形缓冲区 */
+    g_kbd_head   = 0;
+    g_kbd_tail   = 0;
+    g_shift_down = 0;
+    g_last_code  = 0;
     kbd_init();
 }
 
@@ -237,11 +251,21 @@ static void kbd_wait_ibf(void)
     }
 }
 
-/* 使能 i8042 键盘端口并清空固件遗留的扫描码 */
+/* 使能 i8042 键盘端口与 IRQ1 中断,并清空固件遗留的扫描码 */
 static void kbd_init(void)
 {
     kbd_wait_ibf();
     outb(0xAE, KBD_CMD_PORT);       /* 使能第一 PS/2 端口 */
+    kbd_wait_ibf();
+    outb(0x20, KBD_CMD_PORT);       /* 读取控制器命令字节 */
+    while (!(inb(KBD_STATUS_PORT) & 0x01)) {}
+    UINT8 cmd = inb(KBD_DATA_PORT);
+
+    kbd_wait_ibf();
+    outb(0x60, KBD_CMD_PORT);       /* 写回命令字节:开启 IRQ1(bit0=1) */
+    kbd_wait_ibf();
+    outb(cmd | 0x01, KBD_DATA_PORT);
+
     while (inb(KBD_STATUS_PORT) & 0x01)
         (void)inb(KBD_DATA_PORT);
 }
@@ -281,38 +305,67 @@ static const char scancode_shift[128] = {
     [0x39] = ' ',
 };
 
-/* 读取一个按键的 ASCII 字符(处理 Shift 按下/释放与 0xE0 扩展码) */
-static char kbd_getchar(void)
+/* IRQ1 键盘中断处理:扫描码转换为字符后直接写入键盘环形缓冲区 */
+void io_kbd_irq_handler(void)
 {
-    static int shift_down = 0;
-    UINT8 last_code = 0;
+    UINT8 sc = inb(KBD_DATA_PORT);
 
-    for (;;) {
-        /* 轮询等待输出缓冲非空(pause 省电,不依赖 PIC 键盘中断) */
-        while (!(inb(KBD_STATUS_PORT) & 0x01)) {
-            __asm__ volatile ("pause");
-        }
-        UINT8 sc = inb(KBD_DATA_PORT);
+    if (sc == 0xE0) { g_last_code = sc; return; }
+    if (g_last_code == 0xE0) { g_last_code = 0; return; }
 
-        if (sc == 0xE0) { last_code = sc; continue; }
-        if (last_code == 0xE0) { last_code = 0; continue; }
+    if (sc == 0x2A || sc == 0x36) { g_shift_down = 1; return; }
+    if (sc == 0xAA || sc == 0xB6) { g_shift_down = 0; return; }
+    if (sc & 0x80) return;          /* 忽略其他释放码 */
 
-        if (sc == 0x2A || sc == 0x36) { shift_down = 1; continue; }
-        if (sc == 0xAA || sc == 0xB6) { shift_down = 0; continue; }
-        if (sc & 0x80) continue;    /* 忽略其他释放码 */
+    char c = g_shift_down ? scancode_shift[sc] : scancode_normal[sc];
+    if (!c) return;
 
-        char c = shift_down ? scancode_shift[sc] : scancode_normal[sc];
-        if (c) return c;
+    uint32_t next = (g_kbd_head + 1U) % KBD_RING_SIZE;
+    if (next != g_kbd_tail) {       /* 环形缓冲区满时丢弃新按键 */
+        g_kbd_ring[g_kbd_head] = c;
+        g_kbd_head = next;
     }
 }
 
+/* 从键盘环形缓冲区取一个字符;无数据时开中断 hlt 等待 IRQ1 */
+static char kbd_read_char(void)
+{
+    for (;;) {
+        uint32_t tail = g_kbd_tail;
+        if (tail != g_kbd_head) {
+            char c = g_kbd_ring[tail];
+            g_kbd_tail = (tail + 1U) % KBD_RING_SIZE;
+            return c;
+        }
+        __asm__ volatile ("sti; hlt" ::: "memory");
+    }
+}
+
+/* 通过系统调用 1 (SYS_WRITE) 将 len 字节写入普通内存 */
+static uint64_t kwrite_mem(void *dst, const void *src, uint64_t len)
+{
+    uint64_t ret;
+    __asm__ volatile (
+        "int $0x80"
+        : "=a"(ret)
+        : "a"((uint64_t)SYS_WRITE),
+          "D"(dst),
+          "S"(src),
+          "d"(len)
+        : "memory"
+    );
+    return ret;
+}
+
+/* 从键盘缓冲区读取一行,回显与编辑后通过 SYS_WRITE 写入 buf 并补 '\0' */
 char *kgets(char *buf, size_t size)
 {
     if (!buf || size == 0) return NULL;
 
+    char line[KBD_RING_SIZE];
     size_t len = 0;
     for (;;) {
-        char c = kbd_getchar();
+        char c = kbd_read_char();
         if (c == '\n' || c == '\r') {
             kwrite(&c, 1);
             break;
@@ -326,11 +379,17 @@ char *kgets(char *buf, size_t size)
         }
         if ((unsigned char)c < 32 || (unsigned char)c >= 127)
             continue;
+        if (len + 1 >= sizeof(line))
+            continue;               /* 行编辑缓冲已满,丢弃多余按键 */
         if (len + 1 >= size)
-            continue;               /* 缓冲区已满,丢弃多余按键 */
-        buf[len++] = c;
+            continue;               /* 目标缓冲区已满,等待回车或退格 */
+        line[len++] = c;
         kwrite(&c, 1);
     }
-    buf[len] = '\0';
+
+    /* 用 write 调用号把缓冲区内容写入用户提供的内存 */
+    size_t written = (size_t)kwrite_mem(buf, line, len);
+    if (written < size)
+        buf[written] = '\0';
     return buf;
 }

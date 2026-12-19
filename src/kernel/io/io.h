@@ -11,8 +11,11 @@ void io_init(const kernel_params_t *params);
 /* 内核格式化输出:支持 %s %c %d %u %x %lx %lu %% */
 void kprintf(const char *fmt, ...);
 
-/* 从键盘读取一行输入到 buf(最多 size-1 个字符 + '\0'),支持退格与回显 */
+/* 从键盘环形缓冲区读取一行输入到 buf(最多 size-1 个字符 + '\0'),支持退格与回显 */
 char *kgets(char *buf, size_t size);
+
+/* 键盘中断入口(由 IRQ1 调用):将用户按键扫描码转换后直接写入环形缓冲区 */
+void io_kbd_irq_handler(void);
 
 /* 控制台系统调用接口:io_console_buf() 返回控制台缓冲区地址,
  * 向该地址调用 SYS_WRITE 会将源数据渲染到 GOP 帧缓冲 */

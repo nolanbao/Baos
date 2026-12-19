@@ -96,8 +96,8 @@ static void pic_remap(void)
     IOAPIC_IOREGSEL = 0x11;
     IOAPIC_IOWIN    = 0x00000000;
 
-    /* 最后仅开放 IRQ0(PIT),键盘仍由 io.c 轮询读取 */
-    outb(0xFE, PIC1_DATA);
+    /* 开放 IRQ0(PIT)与 IRQ1(键盘),键盘中断将按键写入 io.c 环形缓冲区 */
+    outb(0xF4, PIC1_DATA);
 }
 
 void timer_init(const kernel_params_t *params)
@@ -133,8 +133,7 @@ void isr_dispatch(uint64_t vector)
         g_ticks++;
         outb(PIC_EOI, PIC1_CMD);
     } else if (vector == IRQ_KEYBOARD) {
-        /* 键盘中断暂由 io.c 轮询读取;这里只读掉数据并发送 EOI,避免中断风暴 */
-        (void)inb(0x60);
+        io_kbd_irq_handler();
         outb(PIC_EOI, PIC1_CMD);
     } else if (vector < 32) {
         /* 未处理 CPU 异常:关中断并停机,避免在固件 IDT 中崩溃 */

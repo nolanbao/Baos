@@ -113,11 +113,11 @@ void kmain(kernel_params_t *params)
     sys_dst[written] = '\0';
     kprintf("syscall write: ret=%lu, dst=\"%s\"\n", written, sys_dst);
 
-    /* ==================== 5. 系统调用 Shell ==================== */
+    /* ==================== 5. 系统调用 Shell(先启动 PIT 与键盘中断) ==================== */
+    timer_init(params);
     shell_run();
 
     /* ==================== 6. PIT 时钟中断测试 ==================== */
-    timer_init(params);
     for (int i = 0;; i++) {
         timer_sleep_ms(1000);
         kprintf("PIT tick: %lu (%lu ms)\n",
