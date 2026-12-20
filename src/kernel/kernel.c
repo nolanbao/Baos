@@ -113,15 +113,18 @@ void kmain(kernel_params_t *params)
     sys_dst[written] = '\0';
     kprintf("syscall write: ret=%lu, dst=\"%s\"\n", written, sys_dst);
 
-    /* ==================== 5. 系统调用 Shell(先启动 PIT 与键盘中断) ==================== */
+    /* ==================== 5. 系统调用 Shell(先启动 PIT/APIC 与键盘中断) ==================== */
     timer_init(params);
+    kprintf("Timer = %s, TSC uptime=%lu us\n",
+            timer_has_apic() == 2 ? "x2APIC" : (timer_has_apic() == 1 ? "xAPIC" : "PIC"),
+            timer_uptime_us());
     shell_run();
 
-    /* ==================== 6. PIT 时钟中断测试 ==================== */
+    /* ==================== 6. PIT 时钟中断测试(微秒级睡眠) ==================== */
     for (int i = 0;; i++) {
-        timer_sleep_ms(1000);
-        kprintf("PIT tick: %lu (%lu ms)\n",
-                (uint64_t)timer_ticks(), (uint64_t)timer_uptime_ms());
+        kusleep(1000000ULL);
+        kprintf("PIT tick: %lu (%lu us)\n",
+                (uint64_t)timer_ticks(), timer_uptime_us());
     }
 
     for (;;) __asm__ volatile ("cli; hlt");

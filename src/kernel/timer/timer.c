@@ -2,12 +2,17 @@
 #include "../io/io.h"
 
 /* ---------------------------------------------------------------
- * baos kernel —— 8254 PIT 时钟中断 + 8259A PIC + IDT 中断门
+ * baos kernel —— 8254 PIT 时钟中断 + 8259A PIC / APIC + TSC 微秒计时
  *
  * 向量分配:
  *   0x00~0x1F : CPU 异常(由 entry.S 的默认桩兜底)
  *   0x20~0x27 : 主 PIC IRQ0~IRQ7(IRQ0 = PIT, IRQ1 = 键盘)
  *   0x28~0x2F : 从 PIC IRQ8~IRQ15
+ *   0x30      : LAPIC 定时器向量(预留)
+ *   0xFF      : LAPIC Spurious 向量
+ *
+ * 微秒计时:启动时用 PIT 100 Hz 中断校准 TSC 频率,再通过 rdtsc 提供
+ * 微秒级 uptime 与 kusleep;无论使用 8259A PIC 还是 APIC 均可工作。
  * --------------------------------------------------------------- */
 
 #define PIT_BASE_FREQ       1193182U
@@ -23,10 +28,18 @@
 #define PIC_VECTOR_BASE     0x20
 #define IRQ_PIT             0x20
 #define IRQ_KEYBOARD        0x21
+#define LAPIC_TIMER_VECTOR  0x30
+#define LAPIC_SPURIOUS_VEC  0xFF
 
 #define IOAPIC_BASE         0xFEC00000ULL
 #define IOAPIC_IOREGSEL     (*(volatile uint32_t *)(uintptr_t)(IOAPIC_BASE + 0x00))
 #define IOAPIC_IOWIN        (*(volatile uint32_t *)(uintptr_t)(IOAPIC_BASE + 0x10))
+
+#define MSR_IA32_APIC_BASE  0x1B
+#define MSR_IA32_X2APIC_SIVR 0x80F
+#define APIC_BASE_ENABLE    (1ULL << 11)
+#define APIC_BASE_X2APIC    (1ULL << 10)
+#define LAPIC_SVR_ENABLE    0x100U
 
 typedef struct __attribute__((packed)) {
     uint16_t offset_lo;
@@ -44,12 +57,58 @@ typedef struct __attribute__((packed)) {
 } idtr_t;
 
 static volatile uint64_t g_ticks;
+static uint64_t          g_tsc_hz;
+static int               g_apic_mode;
 static idt_gate_t       *g_idt;
 
 /* entry.S 中定义的中断入口桩 */
 extern void isr_irq0(void);
 extern void isr_irq1(void);
 extern void isr_default(void);
+
+static inline uint64_t rdtsc(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline uint64_t rdmsr(uint32_t msr)
+{
+    uint32_t lo, hi;
+    __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void wrmsr(uint32_t msr, uint64_t val)
+{
+    __asm__ volatile ("wrmsr" : : "c"(msr), "a"((uint32_t)val), "d"((uint32_t)(val >> 32)));
+}
+
+static void cpuid(uint32_t leaf, uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx)
+{
+    __asm__ volatile ("cpuid"
+                      : "=a"(*eax), "=b"(*ebx), "=c"(*ecx), "=d"(*edx)
+                      : "a"(leaf), "c"(0));
+}
+
+/* 检测并启用 APIC:优先 x2APIC,其次 xAPIC;均不可用时回退 8259A PIC */
+static void apic_init(void)
+{
+    uint32_t eax, ebx, ecx, edx;
+    cpuid(1, &eax, &ebx, &ecx, &edx);
+    if (ecx & (1U << 21)) {                 /* CPUID.01h:ECX[21] = x2APIC */
+        wrmsr(MSR_IA32_APIC_BASE, rdmsr(MSR_IA32_APIC_BASE) | APIC_BASE_ENABLE | APIC_BASE_X2APIC);
+        wrmsr(MSR_IA32_X2APIC_SIVR, LAPIC_SPURIOUS_VEC | LAPIC_SVR_ENABLE);
+        g_apic_mode = 2;
+    } else if (edx & (1U << 9)) {           /* CPUID.01h:EDX[9] = xAPIC */
+        volatile uint32_t *lapic_svr = (volatile uint32_t *)(uintptr_t)0xFEE000F0ULL;
+        uint64_t base = rdmsr(MSR_IA32_APIC_BASE);
+        wrmsr(MSR_IA32_APIC_BASE, base | APIC_BASE_ENABLE);
+        *lapic_svr = LAPIC_SPURIOUS_VEC | LAPIC_SVR_ENABLE;
+        g_apic_mode = 1;
+    }
+}
 
 static void idt_set_gate(uint8_t vec, uint16_t cs_sel, void (*handler)(void), uint8_t type_attr)
 {
@@ -108,13 +167,16 @@ void timer_init(const kernel_params_t *params)
     if (!g_idt) g_idt = (idt_gate_t *)(uintptr_t)params->idt_base;
     uint16_t cs = find_kernel_cs(params);
 
-    /* 安装默认异常兜底与 IRQ0 中断门(使用中断门,进入时硬件自动清 IF) */
+    /* 安装默认异常兜底与 IRQ0/IRQ1 中断门(使用中断门,进入时硬件自动清 IF) */
     for (int v = 0; v < 32; v++)
         idt_set_gate((uint8_t)v, cs, isr_default, 0x8E);
     idt_set_gate(IRQ_PIT, cs, isr_irq0, 0x8E);
     idt_set_gate(IRQ_KEYBOARD, cs, isr_irq1, 0x8E);
+    idt_set_gate(LAPIC_TIMER_VECTOR, cs, isr_default, 0x8E);
 
+    g_apic_mode = 0;
     pic_remap();
+    apic_init();            /* 优先启用 x2APIC/xAPIC,不可用时保留 8259A PIC 路径 */
 
     /* 配置 PIT 通道 0: 模式 3(方波), 先低后高字节, 二进制计数 */
     g_ticks = 0;
@@ -123,7 +185,18 @@ void timer_init(const kernel_params_t *params)
     outb((uint8_t)(divisor & 0xFF), PIT_CH0_PORT);
     outb((uint8_t)((divisor >> 8) & 0xFF), PIT_CH0_PORT);
 
+    /* 用 PIT 100 Hz 中断校准 TSC 频率:先对齐到下一个完整 tick 边界,
+     * 再测量完整 2 个 tick(20 ms)的 TSC 差值,避免半周期误差 */
     __asm__ volatile ("sti");
+    uint64_t start_tick = g_ticks;
+    while (g_ticks == start_tick)
+        __asm__ volatile ("hlt");
+    start_tick = g_ticks;
+    uint64_t t0 = rdtsc();
+    while (g_ticks - start_tick < 2)
+        __asm__ volatile ("hlt");
+    uint64_t t1 = rdtsc();
+    g_tsc_hz = ((t1 - t0) * PIT_HZ) / 2;
 }
 
 /* 由 entry.S 中断桩调用 */
@@ -138,6 +211,13 @@ void isr_dispatch(uint64_t vector)
     } else if (vector < 32) {
         /* 未处理 CPU 异常:关中断并停机,避免在固件 IDT 中崩溃 */
         for (;;) __asm__ volatile ("cli; hlt");
+    } else if (g_apic_mode) {
+        /* APIC 模式下确认 LAPIC EOI(0xFEE000B0 / x2APIC MSR 0x80B) */
+        if (g_apic_mode == 2) {
+            wrmsr(0x80B, 0);
+        } else {
+            *(volatile uint32_t *)(uintptr_t)0xFEE000B0ULL = 0;
+        }
     }
 }
 
@@ -146,15 +226,38 @@ uint64_t timer_ticks(void)
     return g_ticks;
 }
 
-uint64_t timer_uptime_ms(void)
+int timer_has_apic(void)
 {
-    return g_ticks * (1000ULL / PIT_HZ);
+    return g_apic_mode;
 }
 
-void timer_sleep_ms(uint64_t ms)
+/* 基于校准后的 TSC 返回微秒级运行时间 */
+uint64_t timer_uptime_us(void)
 {
-    uint64_t target = g_ticks + (ms * PIT_HZ + 999ULL) / 1000ULL;
-    while ((int64_t)(g_ticks - target) < 0) {
-        __asm__ volatile ("hlt");
+    if (!g_tsc_hz) return g_ticks * (1000000ULL / PIT_HZ);
+    uint64_t tsc = rdtsc();
+    /* 拆成 (tsc / hz) * 1e6 + (tsc % hz) * 1e6 / hz,避免 64 位乘法溢出 */
+    return (tsc / g_tsc_hz) * 1000000ULL + ((tsc % g_tsc_hz) * 1000000ULL) / g_tsc_hz;
+}
+
+uint64_t timer_uptime_ms(void)
+{
+    return timer_uptime_us() / 1000ULL;
+}
+
+/* 微秒级睡眠:通过 TSC 判断到期,开中断时用 hlt 等待硬件中断唤醒(兼容 PIC/APIC) */
+void kusleep(uint64_t us)
+{
+    if (!us) return;
+    uint64_t target = timer_uptime_us() + us;
+    uint64_t rflags;
+    __asm__ volatile ("pushfq; pop %0" : "=r"(rflags));
+
+    while ((int64_t)(timer_uptime_us() - target) < 0) {
+        if (rflags & 0x200ULL) {
+            __asm__ volatile ("hlt");
+        } else {
+            __asm__ volatile ("pause");
+        }
     }
 }

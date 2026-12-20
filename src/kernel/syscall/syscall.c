@@ -1,6 +1,7 @@
 #include "syscall.h"
 #include "../io/io.h"
 #include "../mm/mm.h"
+#include "../timer/timer.h"
 #include "../../boot/boot_info.h"
 
 /* ---------------------------------------------------------------
@@ -395,6 +396,9 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
         return sys_malloc(arg1, arg2);
     case SYS_FREE:
         return sys_free(arg1);
+    case SYS_USLEEP:
+        kusleep(arg1);
+        return 0;
     default:
         return 0;                   /* 未知系统调用,统一失败返回 0 */
     }

@@ -12,6 +12,9 @@
  *         写入控制台缓冲区并回显
  *       * rdi = 数字地址时,按 <1> <dst> <src> <len> 原样传入 int 0x80
  *   - rax = 0 (SYS_POWER_OFF): 立即断电,无参数
+ *   - rax = 2 (SYS_MALLOC): rdi = 大小, rsi = 权限(RWX)
+ *   - rax = 3 (SYS_FREE)  : rdi = malloc 返回的地址
+ *   - rax = 4 (SYS_USLEEP): rdi = 微秒数(us),调用 kusleep 完成微秒级睡眠
  *   - 输入 exit 退出 Shell
  * --------------------------------------------------------------- */
 
@@ -75,7 +78,7 @@ void shell_run(void)
     char *argv[4];
     static char default_msg[] = "hello from syscall shell!";
 
-    kprintf("syscall shell: format '<rax> <rdi> <rsi> <rdx>' (0=poweroff, 1=write, 2=malloc, 3=free, exit=quit)\n");
+    kprintf("syscall shell: format '<rax> <rdi> <rsi> <rdx>' (0=poweroff, 1=write, 2=malloc, 3=free, 4=usleep, exit=quit)\n");
 
     for (;;) {
         kprintf("syscall> ");

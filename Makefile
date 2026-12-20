@@ -57,7 +57,7 @@ build/mm.o: src/kernel/mm/mm.c src/kernel/mm/mm.h src/kernel/syscall/syscall.h s
 build/timer.o: src/kernel/timer/timer.c src/kernel/timer/timer.h src/kernel/io/io.h src/boot/boot_info.h
 	gcc $(KCFLAGS) -c src/kernel/timer/timer.c -o build/timer.o
 
-build/syscall.o: src/kernel/syscall/syscall.c src/kernel/syscall/syscall.h src/kernel/io/io.h src/boot/boot_info.h
+build/syscall.o: src/kernel/syscall/syscall.c src/kernel/syscall/syscall.h src/kernel/io/io.h src/kernel/timer/timer.h src/boot/boot_info.h
 	gcc $(KCFLAGS) -c src/kernel/syscall/syscall.c -o build/syscall.o
 
 build/shell.o: src/kernel/shell.c src/kernel/shell.h src/kernel/syscall/syscall.h src/kernel/io/io.h src/boot/boot_info.h

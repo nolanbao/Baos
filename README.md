@@ -1,6 +1,6 @@
 # Baos
 
-Baos is a toy x86-64 UEFI operating system written from scratch in C and a tiny bit of GNU assembly. It boots through OVMF/UEFI using **gnu-efi**, hands hardware information from a boot loader to a setup stage, switches to its own GDT/IDT/TSS and 4-level page tables, exits UEFI boot services, and jumps to a freestanding kernel with an `int 0x80` syscall interface (`SYS_POWER_OFF`, `SYS_WRITE`, `SYS_MALLOC`), an interactive syscall shell, a GOP framebuffer console (`kprintf`/`kgets`), a syscall-backed kernel heap (`kmalloc`), and a 100 Hz PIT timer.
+Baos is a toy x86-64 UEFI operating system written from scratch in C and a tiny bit of GNU assembly. It boots through OVMF/UEFI using **gnu-efi**, hands hardware information from a boot loader to a setup stage, switches to its own GDT/IDT/TSS and 4-level page tables, exits UEFI boot services, and jumps to a freestanding kernel with an `int 0x80` syscall interface (`SYS_POWER_OFF`, `SYS_WRITE`, `SYS_MALLOC`, `SYS_FREE`, `SYS_USLEEP`), an interactive syscall shell, a GOP framebuffer console (`kprintf`/`kgets`), a syscall-backed kernel heap (`kmalloc`), and a 100 Hz PIT timer with TSC microsecond timing (`kusleep`).
 
 > **Recommended build environment:** Ubuntu 24.04 (x86-64). Other distributions may have different gnu-efi / OVMF paths or linker behavior.
 
@@ -35,10 +35,11 @@ flowchart LR
      - `1` (`SYS_WRITE`): renders to the framebuffer console when `RDI` targets the console buffer, otherwise copies `RDX` bytes from `RSI` to `RDI` (`memcpy`-like).
      - `2` (`SYS_MALLOC`): allocates 4 KB-aligned physical pages (`RDI` = size, `RSI` = RWX bits `R=1, W=2, X=4`, enforcing W^X so `W+X` is rejected). Splits 2 MB identity-map huge pages into 4 KB page tables on demand, sets PTE `RW`/`NX` bits (enabling `EFER.NXE`), and returns the base address (or `0` on failure).
      - `3` (`SYS_FREE`): frees pages previously allocated by `SYS_MALLOC` (`RDI` = base address), clears their PTEs, flushes the TLB, and merges the physical pages back into the free pool. Returns the number of pages freed, or `0` for invalid/already-freed addresses. All syscalls use a uniform convention: any failure returns `0`.
+     - `4` (`SYS_USLEEP`): sleeps for `RDI` microseconds via `kusleep` (TSC-based, works with both 8259A PIC and LAPIC/x2APIC interrupt delivery), returning `0`.
    - **Syscall Shell (`shell.c`)**: Interactive `syscall>` prompt accepting `<rax> <rdi> <rsi> <rdx>` in decimal or `0x` hex (quoted strings for `write`, defaults missing args to `0`, `exit` to quit).
    - **Console & Keyboard (`io/io.c`)**: 2x-scaled 8x8 ASCII GOP framebuffer console (`kprintf` formats into a buffer and outputs via `SYS_WRITE`), plus IRQ1-driven i8042 PS/2 keyboard input (US Set 1 scancodes converted directly into a ring buffer on interrupt; `kgets` reads the ring buffer, echoes/edits the line, and writes it into the caller's buffer via `SYS_WRITE`).
    - **Memory (`mm/mm.c`)**: Tracks 4 GB `EfiConventionalMemory` free extents from the final UEFI memory map, allocating downward and coalescing adjacent ranges on `SYS_FREE`. Both `kmalloc(size)` and `kfree(ptr)` invoke `SYS_MALLOC(RW)` / `SYS_FREE` directly via inline-assembly `int $0x80`.
-   - **Timer (`timer/timer.c`)**: Remaps the 8259A PIC to `0x20~0x2F` (unmasking IRQ0 and IRQ1), configures the IOAPIC pin 0 redirection for 8259 delivery, installs IDT interrupt gates, dispatches IRQ1 scancodes to the keyboard ring buffer, and starts the 8254 PIT at 100 Hz (`timer_ticks` / `timer_uptime_ms` / `timer_sleep_ms`).
+   - **Timer (`timer/timer.c`)**: Remaps the 8259A PIC to `0x20~0x2F` (unmasking IRQ0 and IRQ1), configures the IOAPIC pin 0 redirection for 8259 delivery, enables LAPIC (`x2APIC` via MSR `0x80F` or `xAPIC` via `0xFEE000F0` when CPUID advertises support, falling back to PIC otherwise), and starts the 8254 PIT at 100 Hz. Calibrates the TSC against two PIT ticks at boot to provide microsecond-resolution `timer_uptime_us()` and `kusleep(us)` (used by syscall `4`).
 
 ---
 
@@ -54,7 +55,7 @@ src/
     ├── entry.S         # Kernel entry stub & interrupt stubs (isr_irq0/isr_irq1/isr_default/isr_syscall)
     ├── kernel.c        # kmain: CPU state self-check, heap, keyboard, syscall shell, and timer tests
     ├── syscall/
-    │   ├── syscall.c / syscall.h # int 0x80 gate, dispatcher, SYS_POWER_OFF (ACPI S5), SYS_WRITE, SYS_MALLOC (W^X), SYS_FREE
+    │   ├── syscall.c / syscall.h # int 0x80 gate, dispatcher, SYS_POWER_OFF (ACPI S5), SYS_WRITE, SYS_MALLOC (W^X), SYS_FREE, SYS_USLEEP
     ├── shell.c / shell.h # Interactive syscall shell (<rax> <rdi> <rsi> <rdx>)
     ├── io/
     │   ├── io.c / io.h # GOP framebuffer console (kprintf via SYS_WRITE), i8042 keyboard (kgets), port I/O
@@ -62,7 +63,7 @@ src/
     ├── mm/
     │   ├── mm.c / mm.h # Physical page extent allocator + syscall-backed kmalloc/kfree
     ├── timer/
-    │   ├── timer.c / timer.h # 8254 PIT (100 Hz), 8259A PIC / IOAPIC, IDT gates, sleep/ticks
+    │   ├── timer.c / timer.h # 8254 PIT (100 Hz), 8259A PIC / LAPIC (xAPIC/x2APIC), IOAPIC, TSC calibration, kusleep(us)
     └── kernel.ld       # Freestanding kernel linker script (base 0x400000)
 Makefile                # Builds EFI apps, freestanding kernel, FAT ESP, and ISO
 ```
@@ -98,7 +99,7 @@ Inside QEMU you should see:
 
 1. Serial/debugcon-style boot log on the UEFI console (`baos boot` → `jumping to setup`).
 2. Setup log (`baos setup`: ELF loaded, GDT/IDT/TSS addresses, `switching CR3`).
-3. White 2x text rendered at the top-left of the graphical framebuffer starting with **`Hello!`**, followed by CPU state, heap self-test, a `syscall write` self-test, and an interactive **`syscall>` shell** (e.g. `1 "hello baos"`, `2 4096 3`, `0` to power off, or `exit` for 100 Hz `PIT tick` updates).
+3. White 2x text rendered at the top-left of the graphical framebuffer starting with **`Hello!`**, followed by CPU state, heap self-test, a `syscall write` self-test, active interrupt controller (`PIC` / `xAPIC` / `x2APIC`) with TSC microsecond uptime, and an interactive **`syscall>` shell** (e.g. `1 "hello baos"`, `2 4096 3`, `4 500000` to sleep 500 ms, `0` to power off, or `exit` for 100 Hz `PIT tick` updates every 1,000,000 us).
 
 ---
 
