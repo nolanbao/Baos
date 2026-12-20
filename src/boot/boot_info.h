@@ -113,6 +113,7 @@ typedef struct {
 
     /* ---- 固件表与显示(原样转交,供驱动/解析器使用) ---- */
     UINT64  rsdp;
+    UINT64  acpi1_rsdp;                 /* ACPI 1.0 RSDP(RSDT 回退)   */
     UINT64  fb_base;
     UINT64  fb_size;
     UINT32  fb_width;

@@ -3,161 +3,85 @@
 #include "../mm/mm.h"
 #include "../timer/timer.h"
 #include "../../boot/boot_info.h"
-
-/* ---------------------------------------------------------------
- * ACPI 表结构(仅取断电所需字段)
- * --------------------------------------------------------------- */
-typedef struct {
-    char     sig[8];                /* "RSD PTR " */
-    uint8_t  checksum;
-    char     oemid[6];
-    uint8_t  revision;
-    uint32_t rsdt_addr;
-    uint32_t length;                /* ACPI 2.0+ 有效 */
-    uint64_t xsdt_addr;
-    uint8_t  ext_checksum;
-    uint8_t  reserved[3];
-} __attribute__((packed)) acpi_rsdp_t;
-
-typedef struct {
-    char     sig[4];
-    uint32_t length;
-    uint8_t  revision;
-    uint8_t  checksum;
-    char     oemid[6];
-    char     oem_table_id[8];
-    uint32_t oem_revision;
-    uint32_t creator_id;
-    uint32_t creator_revision;
-} __attribute__((packed)) acpi_sdt_hdr_t;
-
-typedef struct {
-    acpi_sdt_hdr_t hdr;
-    uint32_t       entries[];
-} __attribute__((packed)) acpi_rsdt_t;
-
-typedef struct {
-    acpi_sdt_hdr_t hdr;
-    uint64_t       entries[];
-} __attribute__((packed)) acpi_xsdt_t;
-
-typedef struct {
-    acpi_sdt_hdr_t hdr;
-    uint32_t       firmware_ctrl;
-    uint32_t       dsdt;
-    uint8_t        reserved0;
-    uint8_t        preferred_pm_profile;
-    uint16_t       sci_int;
-    uint32_t       smi_cmd;
-    uint8_t        acpi_enable;
-    uint8_t        acpi_disable;
-    uint8_t        s4bios_req;
-    uint8_t        pstate_cnt;
-    uint32_t       pm1a_evt_blk;
-    uint32_t       pm1b_evt_blk;
-    uint32_t       pm1a_cnt_blk;
-    uint32_t       pm1b_cnt_blk;
-    uint32_t       pm2_cnt_blk;
-    uint32_t       pm_tmr_blk;
-    uint8_t        reserved1[15];
-    /* ACPI 2.0+ 扩展字段(需 hdr.length >= 244) */
-    uint16_t       fadt_minor_rev;
-    uint16_t       flags;
-    uint16_t       arm_boot_arch;
-    uint8_t        fadt_major_rev;
-    uint8_t        reserved2;
-    uint32_t       x_firmware_ctrl;
-    uint32_t       x_dsdt;
-    uint8_t        x_pm1a_evt_blk[12];
-    uint8_t        x_pm1b_evt_blk[12];
-    uint8_t        x_pm1a_cnt_blk[12];  /* GAS: 地址空间/位宽/偏移/地址 */
-    uint8_t        x_pm1b_cnt_blk[12];
-} __attribute__((packed)) acpi_fadt_t;
-
-static uint8_t acpi_checksum(const void *ptr, uint32_t len)
-{
-    const uint8_t *p = (const uint8_t *)ptr;
-    uint8_t sum = 0;
-    for (uint32_t i = 0; i < len; i++) sum += p[i];
-    return sum;
-}
+#include "../../boot/acpi.h"
 
 static uint64_t g_pm1a_cnt_blk;
-static uint8_t  g_pm1_cnt_len;
+static uint64_t g_pm1b_cnt_blk;
+static uint8_t  g_pm1_cnt_bytes;
 static uint16_t g_slp_typ_s5;
+static uint32_t g_smi_cmd;
+static uint8_t  g_acpi_enable;
 
-/* 从 DSDT 的 AML 字节码中查找 Name(\_S5_, Package { SLP_TYPa, ... }) */
-static uint16_t acpi_find_s5_type(uint32_t dsdt_addr)
+/* 从 DSDT 的 AML 字节码中查找 Name(\_S5_, Package { SLP_TYPa, ... })
+ * 兼容单/多字节 PkgLength,以及整数常量前的 BytePrefix(0x0A)/WordPrefix(0x0B) */
+static uint16_t acpi_find_s5_type(uint64_t dsdt_addr)
 {
     if (!dsdt_addr) return 0;
     const uint8_t *p = (const uint8_t *)(uintptr_t)dsdt_addr;
     if (p[0] != 'D' || p[1] != 'S' || p[2] != 'D' || p[3] != 'T') return 0;
 
     uint32_t len = *(const uint32_t *)(p + 4);
-    for (uint32_t i = 0; i + 10 < len; i++) {
-        /* 匹配 "_S5_" + PackageOp(0x12) + PkgLength + NumElements(0x02) + SLP_TYPa */
-        if (p[i] == '_' && p[i+1] == 'S' && p[i+2] == '5' && p[i+3] == '_' &&
-            p[i+4] == 0x12 && p[i+6] == 0x02 && p[i+7] <= 7) {
-            return (uint16_t)(p[i+7] & 7);
+    if (len > 0x100000) return 0;   /* 防御异常 DSDT 长度 */
+    for (uint32_t i = 0; i + 8 < len; i++) {
+        if (p[i] == '_' && p[i+1] == 'S' && p[i+2] == '5' && p[i+3] == '_') {
+            uint32_t j = i + 4;
+            if (p[j] == 0x08) j++;          /* NameOp */
+            if (p[j] != 0x12) continue;     /* PackageOp */
+            j++;
+            /* 跳过 PkgLength(1~4 字节,首字节高 2 位表示后续字节数) */
+            uint8_t pkg_len = p[j];
+            j += 1 + (pkg_len >> 6);
+            if (p[j] != 0x02) continue;     /* NumElements = 2 */
+            j++;
+            if (p[j] == 0x0A) j++;          /* BytePrefix */
+            else if (p[j] == 0x0B) j += 2;  /* WordPrefix */
+            if (p[j] <= 7) return (uint16_t)p[j];
         }
     }
     return 0;
 }
 
-static void acpi_init_poweroff(uint64_t rsdp_addr)
+static void acpi_init_poweroff(uint64_t rsdp_addr, uint64_t acpi1_rsdp)
 {
-    g_pm1a_cnt_blk = 0;
-    g_pm1_cnt_len  = 0;
-    g_slp_typ_s5   = 0;
-    if (!rsdp_addr) return;
+    g_pm1a_cnt_blk  = 0;
+    g_pm1b_cnt_blk  = 0;
+    g_pm1_cnt_bytes = 0;
+    g_slp_typ_s5    = 0;
+    g_smi_cmd       = 0;
+    g_acpi_enable   = 0;
 
-    const acpi_rsdp_t *rsdp = (const acpi_rsdp_t *)(uintptr_t)rsdp_addr;
-    if (rsdp->sig[0] != 'R' || rsdp->sig[1] != 'S' || rsdp->sig[2] != 'D' ||
-        rsdp->sig[3] != ' ' || rsdp->sig[4] != 'P' || rsdp->sig[5] != 'T' ||
-        rsdp->sig[6] != 'R' || rsdp->sig[7] != ' ' ||
-        acpi_checksum(rsdp, 20) != 0) return;
+    const acpi_fadt_t *f = (const acpi_fadt_t *)acpi_find_table(rsdp_addr, "FACP");
+    if (!f && acpi1_rsdp != rsdp_addr)
+        f = (const acpi_fadt_t *)acpi_find_table(acpi1_rsdp, "FACP");
+    if (!f || f->header.length < 56) return;
 
-    const acpi_sdt_hdr_t *fadt = NULL;
-    if (rsdp->revision >= 2 && rsdp->xsdt_addr) {
-        const acpi_xsdt_t *xsdt = (const acpi_xsdt_t *)(uintptr_t)rsdp->xsdt_addr;
-        if (xsdt->hdr.length < sizeof(acpi_sdt_hdr_t)) return;
-        uint64_t n = (xsdt->hdr.length - sizeof(acpi_sdt_hdr_t)) / 8;
-        for (uint64_t i = 0; i < n; i++) {
-            const acpi_sdt_hdr_t *t = (const acpi_sdt_hdr_t *)(uintptr_t)xsdt->entries[i];
-            if (t->sig[0] == 'F' && t->sig[1] == 'A' && t->sig[2] == 'C' && t->sig[3] == 'P') {
-                fadt = t;
-                break;
-            }
-        }
-    } else if (rsdp->rsdt_addr) {
-        const acpi_rsdt_t *rsdt = (const acpi_rsdt_t *)(uintptr_t)rsdp->rsdt_addr;
-        if (rsdt->hdr.length < sizeof(acpi_sdt_hdr_t)) return;
-        uint32_t n = (rsdt->hdr.length - sizeof(acpi_sdt_hdr_t)) / 4;
-        for (uint32_t i = 0; i < n; i++) {
-            const acpi_sdt_hdr_t *t = (const acpi_sdt_hdr_t *)(uintptr_t)rsdt->entries[i];
-            if (t->sig[0] == 'F' && t->sig[1] == 'A' && t->sig[2] == 'C' && t->sig[3] == 'P') {
-                fadt = t;
-                break;
-            }
-        }
+    uint64_t dsdt = f->dsdt;
+    if (f->header.length >= sizeof(acpi_fadt_t) && f->x_dsdt)
+        dsdt = f->x_dsdt;
+    g_slp_typ_s5 = acpi_find_s5_type(dsdt);
+
+    /* 若芯片组仍处于 Legacy 模式(SCI_EN=0),记录 SMI_CMD/ACPI_ENABLE 供关机前切换 */
+    if (f->smi_cmd && f->acpi_enable) {
+        g_smi_cmd     = f->smi_cmd;
+        g_acpi_enable = f->acpi_enable;
     }
-    if (!fadt || fadt->length < sizeof(acpi_sdt_hdr_t) + 56) return;
 
-    const acpi_fadt_t *f = (const acpi_fadt_t *)fadt;
-    g_slp_typ_s5 = acpi_find_s5_type(f->dsdt);
-    if (f->hdr.length >= 244 && f->x_pm1a_cnt_blk[0] == 1 /* System I/O */) {
+    if (f->header.length >= sizeof(acpi_fadt_t) &&
+        f->x_pm1a_cnt_blk[0] == 1 /* System I/O */) {
         uint64_t addr;
         __builtin_memcpy(&addr, &f->x_pm1a_cnt_blk[4], sizeof(addr));
         if (addr) {
-            g_pm1a_cnt_blk = addr;
-            g_pm1_cnt_len  = f->x_pm1a_cnt_blk[1];  /* Register Bit Width / 8 */
-            if (g_pm1_cnt_len == 0) g_pm1_cnt_len = 2;
+            g_pm1a_cnt_blk  = addr;
+            g_pm1_cnt_bytes = (uint8_t)(f->x_pm1a_cnt_blk[1] / 8);
+            if (f->x_pm1b_cnt_blk[0] == 1)
+                __builtin_memcpy(&g_pm1b_cnt_blk, &f->x_pm1b_cnt_blk[4], sizeof(uint64_t));
             return;
         }
     }
     if (f->pm1a_cnt_blk) {
-        g_pm1a_cnt_blk = f->pm1a_cnt_blk;
-        g_pm1_cnt_len  = 2;
+        g_pm1a_cnt_blk  = f->pm1a_cnt_blk;
+        g_pm1b_cnt_blk  = f->pm1b_cnt_blk;
+        g_pm1_cnt_bytes = 2;
     }
 }
 
@@ -166,8 +90,16 @@ __attribute__((noreturn))
 static uint64_t sys_poweroff(void)
 {
     if (g_pm1a_cnt_blk) {
-        /* ACPI PM1 Control: (SLP_TYPa << 10) | SLP_EN(1 << 13) */
-        outw((uint16_t)((g_slp_typ_s5 << 10) | (1U << 13)), (uint16_t)g_pm1a_cnt_blk);
+        /* 若固件尚未启用 ACPI 模式,写 SMI_CMD 触发 ACPI_ENABLE 切换 */
+        if (g_smi_cmd && g_acpi_enable) {
+            outb(g_acpi_enable, (uint16_t)g_smi_cmd);
+            for (int i = 0; i < 100000; i++) __asm__ volatile ("pause");
+        }
+        /* ACPI PM1 Control: (SLP_TYPa << 10) | SLP_EN(1 << 13);规范要求同时写 PM1a/PM1b */
+        uint16_t val = (uint16_t)((g_slp_typ_s5 << 10) | ACPI_PM1_SLP_EN);
+        outw(val, (uint16_t)g_pm1a_cnt_blk);
+        if (g_pm1b_cnt_blk)
+            outw(val, (uint16_t)g_pm1b_cnt_blk);
     }
     for (;;) __asm__ volatile ("cli; hlt");
 }
@@ -408,5 +340,5 @@ void syscall_init(const kernel_params_t *params)
 {
     for (uint64_t i = 0; i < MAX_ALLOCATIONS; i++) g_allocs[i].pages = 0;
     syscall_set_gate(SYSCALL_VECTOR, isr_syscall);
-    acpi_init_poweroff(params ? params->rsdp : 0);
+    acpi_init_poweroff(params ? params->rsdp : 0, params ? params->acpi1_rsdp : 0);
 }

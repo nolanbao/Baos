@@ -1,3 +1,5 @@
+all: build/baos.iso build/baos-usb.img
+
 CEFI = gcc -I/usr/include/efi -fno-stack-protector -fpic -fshort-wchar -mno-red-zone
 LEFI = ld -nostdlib -znocombreloc -T /usr/lib/elf_x86_64_efi.lds -shared -Bsymbolic /usr/lib/crt0-efi-x86_64.o
 MEFI = objcopy -j .text -j .sdata -j .data -j .dynamic -j .dynsym -j .rel -j .rela -j .reloc --target=efi-app-x86_64
@@ -24,6 +26,28 @@ build/baos.iso: build/BOOTX64.EFI build/SETUP.EFI build/kernel.elf
 		-append_partition 2 0xef build/iso_root/efi.img \
 		build/iso_root/
 
+# 真机 U 盘镜像: GPT 分区表 + 34 MiB FAT32 ESP(\EFI\BOOT\BOOTX64.EFI)
+# 写入 U 盘: sudo dd if=build/baos-usb.img of=/dev/sdX bs=4M status=progress conv=fsync
+USB_IMG_SECTORS = 73728
+ESP_START_LBA   = 2048
+ESP_SECTORS     = 69632
+
+build/baos-usb.img: build/BOOTX64.EFI build/SETUP.EFI build/kernel.elf
+	dd if=/dev/zero of=build/usb_esp.img bs=512 count=$(ESP_SECTORS) status=none
+	mkfs.vfat -F 32 -n BAOS build/usb_esp.img >/dev/null
+	mmd -i build/usb_esp.img ::/EFI ::/EFI/BOOT
+	mcopy -i build/usb_esp.img build/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+	mcopy -i build/usb_esp.img build/SETUP.EFI ::/EFI/BOOT/setup.efi
+	mcopy -i build/usb_esp.img build/kernel.elf ::/kernel.elf
+	dd if=/dev/zero of=$@ bs=512 count=$(USB_IMG_SECTORS) status=none
+	sgdisk -Z $@ >/dev/null
+	sgdisk -n 1:$(ESP_START_LBA):+$(ESP_SECTORS)s -t 1:EF00 -c 1:BAOS $@ >/dev/null
+	dd if=build/usb_esp.img of=$@ bs=512 seek=$(ESP_START_LBA) conv=notrunc status=none
+
+usbimg: build/baos-usb.img
+
+.PHONY: all run run-usb usbimg clean uefishell
+
 build/BOOTX64.EFI: build/boot.so
 	$(MEFI) build/boot.so build/BOOTX64.EFI
 
@@ -39,7 +63,7 @@ build/setup.so: build/setup.o
 build/boot.o: src/boot/boot.c src/boot/boot_info.h
 	$(CEFI) -c src/boot/boot.c -o build/boot.o
 
-build/setup.o: src/boot/setup.c src/boot/boot_info.h
+build/setup.o: src/boot/setup.c src/boot/boot_info.h src/boot/acpi.h
 	$(CEFI) -c src/boot/setup.c -o build/setup.o
 
 build/kernel.elf: build/kernel.o build/io.o build/mm.o build/timer.o build/syscall.o build/shell.o build/entry.o src/kernel/kernel.ld
@@ -54,10 +78,10 @@ build/io.o: src/kernel/io/io.c src/kernel/io/io.h src/kernel/io/font8x8.h src/bo
 build/mm.o: src/kernel/mm/mm.c src/kernel/mm/mm.h src/kernel/syscall/syscall.h src/boot/boot_info.h
 	gcc $(KCFLAGS) -c src/kernel/mm/mm.c -o build/mm.o
 
-build/timer.o: src/kernel/timer/timer.c src/kernel/timer/timer.h src/kernel/io/io.h src/boot/boot_info.h
+build/timer.o: src/kernel/timer/timer.c src/kernel/timer/timer.h src/kernel/io/io.h src/boot/boot_info.h src/boot/acpi.h
 	gcc $(KCFLAGS) -c src/kernel/timer/timer.c -o build/timer.o
 
-build/syscall.o: src/kernel/syscall/syscall.c src/kernel/syscall/syscall.h src/kernel/io/io.h src/kernel/timer/timer.h src/boot/boot_info.h
+build/syscall.o: src/kernel/syscall/syscall.c src/kernel/syscall/syscall.h src/kernel/io/io.h src/kernel/timer/timer.h src/boot/boot_info.h src/boot/acpi.h
 	gcc $(KCFLAGS) -c src/kernel/syscall/syscall.c -o build/syscall.o
 
 build/shell.o: src/kernel/shell.c src/kernel/shell.h src/kernel/syscall/syscall.h src/kernel/io/io.h src/boot/boot_info.h
@@ -71,6 +95,11 @@ clean:
 
 run: build/baos.iso
 	qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom build/baos.iso -net none
+
+run-usb: build/baos-usb.img
+	qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -device qemu-xhci \
+		-drive id=usbstick,if=none,file=build/baos-usb.img,format=raw \
+		-device usb-storage,drive=usbstick -net none
 
 uefishell:
 	qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -drive format=raw,file=fat:rw:./ -net none

@@ -1,5 +1,6 @@
 #include "timer.h"
 #include "../io/io.h"
+#include "../../boot/acpi.h"
 
 /* ---------------------------------------------------------------
  * baos kernel —— 8254 PIT 时钟中断 + 8259A PIC / APIC + TSC 微秒计时
@@ -35,11 +36,15 @@
 #define IOAPIC_IOREGSEL     (*(volatile uint32_t *)(uintptr_t)(IOAPIC_BASE + 0x00))
 #define IOAPIC_IOWIN        (*(volatile uint32_t *)(uintptr_t)(IOAPIC_BASE + 0x10))
 
-#define MSR_IA32_APIC_BASE  0x1B
+#define MSR_IA32_APIC_BASE   0x1B
 #define MSR_IA32_X2APIC_SIVR 0x80F
-#define APIC_BASE_ENABLE    (1ULL << 11)
-#define APIC_BASE_X2APIC    (1ULL << 10)
-#define LAPIC_SVR_ENABLE    0x100U
+#define MSR_IA32_X2APIC_LVTT 0x832
+#define APIC_BASE_ENABLE     (1ULL << 11)
+#define APIC_BASE_X2APIC     (1ULL << 10)
+#define LAPIC_SVR_ENABLE     0x100U
+#define LAPIC_LVT_MASKED     (1U << 16)
+
+#define PM_TIMER_FREQ        3579545U
 
 typedef struct __attribute__((packed)) {
     uint16_t offset_lo;
@@ -65,11 +70,14 @@ static idt_gate_t       *g_idt;
 extern void isr_irq0(void);
 extern void isr_irq1(void);
 extern void isr_default(void);
+extern void isr_lapic_timer(void);
+
+static void lapic_timer_stop(void);
 
 static inline uint64_t rdtsc(void)
 {
     uint32_t lo, hi;
-    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    __asm__ volatile ("lfence; rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
     return ((uint64_t)hi << 32) | lo;
 }
 
@@ -107,6 +115,23 @@ static void apic_init(void)
         wrmsr(MSR_IA32_APIC_BASE, base | APIC_BASE_ENABLE);
         *lapic_svr = LAPIC_SPURIOUS_VEC | LAPIC_SVR_ENABLE;
         g_apic_mode = 1;
+    }
+    lapic_timer_stop();     /* 真机固件可能遗留 LAPIC Timer 周期中断,启用后立即停止并屏蔽 */
+}
+
+static void ioapic_mask_all(void)
+{
+    /* 真机固件可能在 IOAPIC 中残留指向未知向量的重定向项,
+     * 先全部屏蔽(bit16=Mask),仅通过 8259A 的 ExtINT 接收 IRQ0/IRQ1 */
+    IOAPIC_IOREGSEL = 0x01;
+    uint32_t ver = IOAPIC_IOWIN;
+    uint32_t max_redir = ((ver >> 16) & 0xFF) + 1;
+    if (max_redir > 120) max_redir = 120;
+    for (uint32_t i = 0; i < max_redir; i++) {
+        IOAPIC_IOREGSEL = (uint32_t)(0x10 + i * 2);
+        IOAPIC_IOWIN = 0x00010000U;     /* Masked, vector 0 */
+        IOAPIC_IOREGSEL = (uint32_t)(0x11 + i * 2);
+        IOAPIC_IOWIN = 0x00000000U;     /* 高 32 位目标 LAPIC ID 清零 */
     }
 }
 
@@ -159,6 +184,77 @@ static void pic_remap(void)
     outb(0xF4, PIC1_DATA);
 }
 
+static void lapic_eoi(void)
+{
+    if (g_apic_mode == 2) {
+        wrmsr(0x80B, 0);
+    } else if (g_apic_mode == 1) {
+        *(volatile uint32_t *)(uintptr_t)0xFEE000B0ULL = 0;
+    }
+}
+
+/* LAPIC Timer 向量 0x30 的兜底处理:固件若残留周期中断,只确认 EOI 不致命 */
+void isr_lapic_timer_c(void)
+{
+    lapic_eoi();
+}
+
+static void lapic_timer_stop(void)
+{
+    if (g_apic_mode == 2) {
+        wrmsr(MSR_IA32_X2APIC_LVTT, LAPIC_TIMER_VECTOR | LAPIC_LVT_MASKED);
+    } else if (g_apic_mode == 1) {
+        volatile uint32_t *lvtt = (volatile uint32_t *)(uintptr_t)0xFEE00320ULL;
+        *lvtt = LAPIC_TIMER_VECTOR | LAPIC_LVT_MASKED;
+        *(volatile uint32_t *)(uintptr_t)0xFEE00380ULL = 0; /* Initial Count = 0 */
+    }
+}
+
+static inline uint32_t pm_timer_read(uint32_t port)
+{
+    return inl(port) & 0x00FFFFFFU;     /* 默认 24 位计数器 */
+}
+
+/* 优先用 ACPI PM Timer(固定 3.579545 MHz,不受 SMI 影响)校准 TSC;
+ * 无 PM Timer 时回退到 PIT 100 Hz 的 2 个完整 tick(20 ms) */
+static uint64_t calibrate_tsc_hz(const kernel_params_t *params)
+{
+    const acpi_fadt_t *fadt = (const acpi_fadt_t *)acpi_find_table(
+        params ? params->rsdp : 0, "FACP");
+    if (!fadt && params && params->acpi1_rsdp && params->acpi1_rsdp != params->rsdp)
+        fadt = (const acpi_fadt_t *)acpi_find_table(params->acpi1_rsdp, "FACP");
+    if (fadt && fadt->pm_tmr_blk && fadt->pm_tmr_len >= 4) {
+        uint32_t port = fadt->pm_tmr_blk;
+        uint64_t start_tick = g_ticks;
+        while (g_ticks == start_tick)
+            __asm__ volatile ("hlt");
+        uint32_t p0 = pm_timer_read(port);
+        uint64_t t0 = rdtsc();
+        start_tick = g_ticks;
+        while (g_ticks - start_tick < 10)   /* 100 ms,跨 24 位回绕也没关系 */
+            __asm__ volatile ("hlt");
+        uint64_t t1 = rdtsc();
+        uint32_t p1 = pm_timer_read(port);
+        uint32_t ticks = (p1 - p0) & 0x00FFFFFFU;
+        if (ticks > 100000U && ticks < 1000000U) {
+            /* tsc_hz = (t1 - t0) * 3579545 / ticks;分步计算防溢出 */
+            return ((t1 - t0) / ticks) * PM_TIMER_FREQ +
+                   (((t1 - t0) % ticks) * PM_TIMER_FREQ) / ticks;
+        }
+    }
+
+    /* 回退:PIT 100 Hz 中断校准(先对齐完整 tick 边界,再测 2 个完整周期) */
+    uint64_t start_tick = g_ticks;
+    while (g_ticks == start_tick)
+        __asm__ volatile ("hlt");
+    start_tick = g_ticks;
+    uint64_t t0 = rdtsc();
+    while (g_ticks - start_tick < 2)
+        __asm__ volatile ("hlt");
+    uint64_t t1 = rdtsc();
+    return ((t1 - t0) * PIT_HZ) / 2;
+}
+
 void timer_init(const kernel_params_t *params)
 {
     idtr_t idtr;
@@ -172,9 +268,10 @@ void timer_init(const kernel_params_t *params)
         idt_set_gate((uint8_t)v, cs, isr_default, 0x8E);
     idt_set_gate(IRQ_PIT, cs, isr_irq0, 0x8E);
     idt_set_gate(IRQ_KEYBOARD, cs, isr_irq1, 0x8E);
-    idt_set_gate(LAPIC_TIMER_VECTOR, cs, isr_default, 0x8E);
+    idt_set_gate(LAPIC_TIMER_VECTOR, cs, isr_lapic_timer, 0x8E);
 
     g_apic_mode = 0;
+    ioapic_mask_all();      /* 屏蔽真机固件残留的所有 IOAPIC 中断源 */
     pic_remap();
     apic_init();            /* 优先启用 x2APIC/xAPIC,不可用时保留 8259A PIC 路径 */
 
@@ -185,18 +282,9 @@ void timer_init(const kernel_params_t *params)
     outb((uint8_t)(divisor & 0xFF), PIT_CH0_PORT);
     outb((uint8_t)((divisor >> 8) & 0xFF), PIT_CH0_PORT);
 
-    /* 用 PIT 100 Hz 中断校准 TSC 频率:先对齐到下一个完整 tick 边界,
-     * 再测量完整 2 个 tick(20 ms)的 TSC 差值,避免半周期误差 */
+    /* 用 ACPI PM Timer(或回退 PIT)校准 TSC 频率 */
     __asm__ volatile ("sti");
-    uint64_t start_tick = g_ticks;
-    while (g_ticks == start_tick)
-        __asm__ volatile ("hlt");
-    start_tick = g_ticks;
-    uint64_t t0 = rdtsc();
-    while (g_ticks - start_tick < 2)
-        __asm__ volatile ("hlt");
-    uint64_t t1 = rdtsc();
-    g_tsc_hz = ((t1 - t0) * PIT_HZ) / 2;
+    g_tsc_hz = calibrate_tsc_hz(params);
 }
 
 /* 由 entry.S 中断桩调用 */
@@ -211,13 +299,10 @@ void isr_dispatch(uint64_t vector)
     } else if (vector < 32) {
         /* 未处理 CPU 异常:关中断并停机,避免在固件 IDT 中崩溃 */
         for (;;) __asm__ volatile ("cli; hlt");
+    } else if (vector == LAPIC_TIMER_VECTOR) {
+        isr_lapic_timer_c();
     } else if (g_apic_mode) {
-        /* APIC 模式下确认 LAPIC EOI(0xFEE000B0 / x2APIC MSR 0x80B) */
-        if (g_apic_mode == 2) {
-            wrmsr(0x80B, 0);
-        } else {
-            *(volatile uint32_t *)(uintptr_t)0xFEE000B0ULL = 0;
-        }
+        lapic_eoi();
     }
 }
 

@@ -43,6 +43,7 @@ kernel_entry:
 
 ISR_STUB isr_irq0, 0x20
 ISR_STUB isr_irq1, 0x21
+ISR_STUB isr_lapic_timer, 0x30
 ISR_STUB isr_default, 0xFF
 
 /* ---------------------------------------------------------------

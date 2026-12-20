@@ -19,7 +19,8 @@
 #define KERNEL_PATH         L"\\kernel.elf"
 #define PAGE_SIZE           4096ULL
 #define KERNEL_STACK_PAGES  8ULL                /* 32 KB 内核栈        */
-#define LOW_IDENTITY_LIMIT  0x40000000ULL       /* 恒等映射前 1 GB     */
+#define IDENTITY_MAP_LIMIT  0x100000000ULL      /* 恒等映射完整 4 GB   */
+#define LOW_4GB_MAX_ADDR    0xFFFFFFFFULL       /* AllocateMaxAddress 上限 */
 
 /* ---------------- ELF64 结构 ---------------- */
 typedef struct {
@@ -110,18 +111,23 @@ typedef struct __attribute__((packed)) {
     UINT64  *pd[4];             /* 4 张 PD → 恒等映射完整 4GB */
 } page_tables_t;
 
-static UINT64 *alloc_zero_pages(EFI_MEMORY_TYPE type, UINTN pages)
+/* 内核页表、栈、TSS 与参数包必须在低 4GB 内(页表仅恒等映射低 4GB)。
+ * AllocateAnyPages 在 >4GB 内存的真机上会把这些对象分到高地址,
+ * 切 CR3 后取指/访问页表立即 #PF → #DF,因此统一限制在 4GB 以下。 */
+static UINT64 *alloc_zero_pages_below4g(EFI_MEMORY_TYPE type, UINTN pages)
 {
     EFI_STATUS s;
-    UINT64    *p = NULL;
+    UINT64     *p = NULL;
+    UINT64      max_addr = LOW_4GB_MAX_ADDR;
 
     s = uefi_call_wrapper(BS->AllocatePages, 4,
-                          AllocateAnyPages, type, pages, (UINT64 *)&p);
+                          AllocateMaxAddress, type, pages, &max_addr);
     if (EFI_ERROR(s)) {
-        Print(L"[!] AllocatePages(%d pages) failed: 0x%lx\n",
+        Print(L"[!] AllocatePages(<4GB, %d pages) failed: 0x%lx\n",
               (int)pages, s);
         return NULL;
     }
+    p = (UINT64 *)(UINTN)max_addr;
     ZeroMem(p, pages * PAGE_SIZE);
     return p;
 }
@@ -203,7 +209,7 @@ static EFI_STATUS load_kernel_elf(EFI_HANDLE ImageHandle, UINT64 *entry_out)
     ph = (Elf64_Phdr *)(buf + eh->e_phoff);
     for (i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != 1) continue;      /* 只关心 PT_LOAD */
-        if (ph[i].p_paddr == 0 || ph[i].p_paddr >= LOW_IDENTITY_LIMIT ||
+        if (ph[i].p_paddr == 0 || ph[i].p_paddr >= IDENTITY_MAP_LIMIT ||
             ph[i].p_filesz > ph[i].p_memsz ||
             ph[i].p_offset + ph[i].p_filesz > read_size) {
             Print(L"[!] bad PT_LOAD paddr=0x%lx filesz=%lu memsz=%lu\n",
@@ -254,10 +260,10 @@ static EFI_STATUS init_paging(page_tables_t *pt)
 {
     UINT64 i, j, addr;
 
-    pt->pml4 = alloc_zero_pages(EfiBootServicesData, 1);
-    pt->pdpt = alloc_zero_pages(EfiBootServicesData, 1);
+    pt->pml4 = alloc_zero_pages_below4g(EfiBootServicesData, 1);
+    pt->pdpt = alloc_zero_pages_below4g(EfiBootServicesData, 1);
     for (i = 0; i < 4; i++) {
-        pt->pd[i] = alloc_zero_pages(EfiBootServicesData, 1);
+        pt->pd[i] = alloc_zero_pages_below4g(EfiBootServicesData, 1);
         if (!pt->pd[i]) return EFI_OUT_OF_RESOURCES;
     }
     if (!pt->pml4 || !pt->pdpt) return EFI_OUT_OF_RESOURCES;
@@ -274,7 +280,12 @@ static EFI_STATUS init_paging(page_tables_t *pt)
         pt->pdpt[i] = ((UINT64)pt->pd[i]) | 0x03ULL;
         for (j = 0; j < 512; j++) {
             addr = i * 0x40000000ULL + j * 0x200000ULL;
-            pt->pd[i][j] = (addr & 0x000FFFFFE00000ULL) | 0x83ULL; /* P|RW|PS */
+            UINT64 flags = 0x83ULL;             /* P | RW | PS (WB) */
+            /* IOAPIC(0xFEC00000) 与 LAPIC(0xFEE00000) 是 MMIO 寄存器页,
+             * 必须设为 UC(PCD|PWT),避免真机把寄存器访问缓存为 WB */
+            if (addr == 0xFEC00000ULL || addr == 0xFEE00000ULL)
+                flags |= 0x18ULL;               /* PCD | PWT */
+            pt->pd[i][j] = (addr & 0x000FFFFFE00000ULL) | flags;
         }
     }
     return EFI_SUCCESS;
@@ -296,9 +307,11 @@ static EFI_STATUS exit_boot_services(EFI_HANDLE ImageHandle,
         return s;
     mmap_size += 16 * sizeof(EFI_MEMORY_DESCRIPTOR) + 8192;
 
-    s = uefi_call_wrapper(BS->AllocatePool, 3,
-                          EfiLoaderData, mmap_size, (VOID **)&kp->mmap_phys);
-    if (EFI_ERROR(s)) return s;
+    UINT64 mmap_pages = (mmap_size + PAGE_SIZE - 1) / PAGE_SIZE;
+    UINT64 *mmap_buf = alloc_zero_pages_below4g(EfiLoaderData, mmap_pages);
+    if (!mmap_buf) return EFI_OUT_OF_RESOURCES;
+    kp->mmap_phys = (UINT64)mmap_buf;
+    mmap_size = mmap_pages * PAGE_SIZE;
 
     /* 注意:此后不能再有会改动内存布局的 Boot Service 调用。
      * 若 ExitBootServices 因 key 失效失败,只能在既有缓冲区内重取图,
@@ -366,10 +379,9 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     Print(L"[*] boot_info OK\n");
 
     /* 2. 分配参数包 */
-    s = uefi_call_wrapper(BS->AllocatePool, 3,
-                          EfiLoaderData, sizeof(kernel_params_t), (VOID **)&kp);
-    if (EFI_ERROR(s)) return s;
-    ZeroMem(kp, sizeof(kernel_params_t));
+    /* 内核参数包也必须位于低 4GB(切页表后内核要读取它) */
+    kp = (kernel_params_t *)alloc_zero_pages_below4g(EfiLoaderData, 1);
+    if (!kp) return EFI_OUT_OF_RESOURCES;
     kp->magic = KERNEL_PARAMS_MAGIC;
 
     /* 3. 加载 kernel.elf */
@@ -379,13 +391,12 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     Print(L"[*] kernel.elf loaded, entry=0x%lx\n", entry);
 
     /* 4. 分配 GDT 用的内核栈、TSS、页表容器 */
-    tss = (tss_t *)alloc_zero_pages(EfiBootServicesData, 1);
-    pt  = (page_tables_t *)alloc_zero_pages(EfiBootServicesData, 1);
+    tss = (tss_t *)alloc_zero_pages_below4g(EfiBootServicesData, 1);
+    pt  = (page_tables_t *)alloc_zero_pages_below4g(EfiBootServicesData, 1);
     if (!tss || !pt) return EFI_OUT_OF_RESOURCES;
 
-    s = (EFI_STATUS)(UINT64)alloc_zero_pages(EfiBootServicesData,
-                                             KERNEL_STACK_PAGES);
-    stack_top = (UINT64)s;
+    stack_top = (UINT64)alloc_zero_pages_below4g(EfiBootServicesData,
+                                                 KERNEL_STACK_PAGES);
     if (!stack_top) return EFI_OUT_OF_RESOURCES;
     stack_top += KERNEL_STACK_PAGES * PAGE_SIZE - 16;
 
@@ -393,6 +404,10 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
      * 选择子,覆盖它们会导致固件调用或异常路径触发 #GP → #DF),
      * 只在原表末尾追加内核段与 TSS,绝不改动原有任何一项 */
     __asm__ volatile ("sgdt %0" : "=m"(old_gdtr));
+    if (old_gdtr.limit + 1 > sizeof(gdt)) {
+        Print(L"[!] firmware GDT too large (%u bytes)\n", old_gdtr.limit + 1);
+        return EFI_UNSUPPORTED;
+    }
     CopyMem(gdt, (VOID *)old_gdtr.base, old_gdtr.limit + 1);
     UINTN idx = (old_gdtr.limit / 8) + 1;
     if (idx + 6 >= GDT_MAX_ENTRIES) return EFI_OUT_OF_RESOURCES;
@@ -416,15 +431,16 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     idtr.limit = sizeof(idt) - 1;
     idtr.base  = (UINT64)idt;
 
-    /* 安全检查:Setup 的代码/数据/GDT/IDT/TSS/栈必须都在恒等映射 1GB 内,
-     * 否则切 CR3 的瞬间取指/压栈就会 page fault */
-    if ((UINT64)&efi_main >= LOW_IDENTITY_LIMIT ||
-        gdtr.base >= LOW_IDENTITY_LIMIT ||
-        idtr.base >= LOW_IDENTITY_LIMIT ||
-        (UINT64)tss >= LOW_IDENTITY_LIMIT ||
-        stack_top >= LOW_IDENTITY_LIMIT ||
-        (UINT64)kp >= LOW_IDENTITY_LIMIT) {
-        Print(L"[!] object above 1GB identity limit!\n");
+    /* 安全检查:Setup 的代码/数据/GDT/IDT/TSS/栈/参数包必须都在低 4GB 恒等映射内,
+     * 否则切 CR3 的瞬间取指/压栈/读参数就会 page fault */
+    if ((UINT64)&efi_main >= IDENTITY_MAP_LIMIT ||
+        gdtr.base >= IDENTITY_MAP_LIMIT ||
+        idtr.base >= IDENTITY_MAP_LIMIT ||
+        (UINT64)tss >= IDENTITY_MAP_LIMIT ||
+        stack_top >= IDENTITY_MAP_LIMIT ||
+        (UINT64)kp >= IDENTITY_MAP_LIMIT ||
+        (UINT64)pt->pml4 >= IDENTITY_MAP_LIMIT) {
+        Print(L"[!] object above 4GB identity limit!\n");
         return EFI_UNSUPPORTED;
     }
 
@@ -439,6 +455,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     kp->kernel_stack_top = stack_top;
     kp->pml4_phys        = (UINT64)pt->pml4;
     kp->rsdp             = bi->rsdp;
+    kp->acpi1_rsdp       = bi->acpi1_rsdp;
     kp->fb_base          = bi->fb_base;
     kp->fb_size          = bi->fb_size;
     kp->fb_width         = bi->fb_width;
