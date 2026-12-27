@@ -78,7 +78,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  day_alrm;
     uint8_t  mon_alrm;
     uint8_t  century;
-    uint8_t  iapc_boot_arch_lo;      /* IA-PC Boot Architecture Flags (低字节) */
+    uint16_t iapc_boot_arch;         /* IA-PC Boot Architecture Flags */
     uint8_t  reserved1;
     uint32_t flags;
     uint8_t  reset_reg[12];          /* Generic Address Structure */
@@ -97,6 +97,16 @@ typedef struct __attribute__((packed)) {
     uint8_t  x_gpe1_blk[12];
 } acpi_fadt_t;
 
+/* FADT 是固件提供的二进制布局，字段偏移错误会让后续地址全部错位。 */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(__builtin_offsetof(acpi_fadt_t, iapc_boot_arch) == 109,
+               "ACPI FADT iapc_boot_arch offset mismatch");
+_Static_assert(__builtin_offsetof(acpi_fadt_t, flags) == 112,
+               "ACPI FADT flags offset mismatch");
+_Static_assert(sizeof(acpi_fadt_t) == 244,
+               "ACPI FADT layout size mismatch");
+#endif
+
 /* FADT.flags bit 8: 1 = PM Timer 为 32 位计数器, 0 = 24 位 */
 #define ACPI_FADT_TMR_VAL_EXT   (1U << 8)
 /* PM1a_CNT 寄存器位 */
@@ -112,32 +122,51 @@ static inline int acpi_checksum_ok(const void *ptr, uint32_t len)
     return sum == 0;
 }
 
+static inline int acpi_sdt_header_ok(const acpi_sdt_header_t *table)
+{
+    if (!table || table->length < sizeof(acpi_sdt_header_t) ||
+        table->length > 0x100000U)
+        return 0;
+    return acpi_checksum_ok(table, table->length);
+}
+
+static inline int acpi_sig_eq(const char *a, const char *b)
+{
+    return a[0] == b[0] && a[1] == b[1] &&
+           a[2] == b[2] && a[3] == b[3];
+}
+
 static inline const acpi_sdt_header_t *acpi_find_table(uint64_t rsdp_addr, const char sig[4])
 {
-    if (!rsdp_addr) return NULL;
+    if (!rsdp_addr || rsdp_addr > 0xFFFFFFFFULL) return NULL;
     const acpi_rsdp_t *rsdp = (const acpi_rsdp_t *)(uintptr_t)rsdp_addr;
-    if (rsdp->revision >= 2 && rsdp->xsdt_addr && rsdp->length >= sizeof(acpi_rsdp_t)) {
+    if (!acpi_checksum_ok(rsdp, 20)) return NULL;
+    if (rsdp->revision >= 2 && rsdp->length >= sizeof(acpi_rsdp_t) &&
+        rsdp->length <= 0x100000U && acpi_checksum_ok(rsdp, rsdp->length) &&
+        rsdp->xsdt_addr && rsdp->xsdt_addr <= 0xFFFFFFFFULL) {
         const acpi_xsdt_t *xsdt = (const acpi_xsdt_t *)(uintptr_t)rsdp->xsdt_addr;
-        if (xsdt->header.sig[0] == 'X' && xsdt->header.sig[1] == 'S' &&
-            xsdt->header.sig[2] == 'D' && xsdt->header.sig[3] == 'T' &&
-            acpi_checksum_ok(xsdt, xsdt->header.length)) {
+        if (acpi_sig_eq(xsdt->header.sig, "XSDT") &&
+            acpi_sdt_header_ok(&xsdt->header)) {
             uint64_t count = (xsdt->header.length - sizeof(acpi_sdt_header_t)) / 8;
             for (uint64_t i = 0; i < count; i++) {
-                const acpi_sdt_header_t *t = (const acpi_sdt_header_t *)(uintptr_t)xsdt->entries[i];
-                if (t && t->sig[0] == sig[0] && t->sig[1] == sig[1] &&
-                    t->sig[2] == sig[2] && t->sig[3] == sig[3])
+                uint64_t addr = xsdt->entries[i];
+                if (!addr || addr > 0xFFFFFFFFULL) continue;
+                const acpi_sdt_header_t *t = (const acpi_sdt_header_t *)(uintptr_t)addr;
+                if (acpi_sig_eq(t->sig, sig) && acpi_sdt_header_ok(t))
                     return t;
             }
         }
     }
     if (rsdp->rsdt_addr) {
         const acpi_rsdt_t *rsdt = (const acpi_rsdt_t *)(uintptr_t)rsdp->rsdt_addr;
-        if (acpi_checksum_ok(rsdt, rsdt->header.length)) {
+        if (acpi_sig_eq(rsdt->header.sig, "RSDT") &&
+            acpi_sdt_header_ok(&rsdt->header)) {
             uint32_t count = (rsdt->header.length - sizeof(acpi_sdt_header_t)) / 4;
             for (uint32_t i = 0; i < count; i++) {
-                const acpi_sdt_header_t *t = (const acpi_sdt_header_t *)(uintptr_t)rsdt->entries[i];
-                if (t && t->sig[0] == sig[0] && t->sig[1] == sig[1] &&
-                    t->sig[2] == sig[2] && t->sig[3] == sig[3])
+                uint32_t addr = rsdt->entries[i];
+                if (!addr) continue;
+                const acpi_sdt_header_t *t = (const acpi_sdt_header_t *)(uintptr_t)addr;
+                if (acpi_sig_eq(t->sig, sig) && acpi_sdt_header_ok(t))
                     return t;
             }
         }

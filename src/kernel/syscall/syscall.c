@@ -21,21 +21,27 @@ static uint16_t acpi_find_s5_type(uint64_t dsdt_addr)
     if (p[0] != 'D' || p[1] != 'S' || p[2] != 'D' || p[3] != 'T') return 0;
 
     uint32_t len = *(const uint32_t *)(p + 4);
-    if (len > 0x100000) return 0;   /* 防御异常 DSDT 长度 */
-    for (uint32_t i = 0; i + 8 < len; i++) {
+    if (len < sizeof(acpi_sdt_header_t) || len > 0x100000 ||
+        !acpi_checksum_ok(p, len)) return 0;
+    for (uint32_t i = 0; i + 4 < len; i++) {
         if (p[i] == '_' && p[i+1] == 'S' && p[i+2] == '5' && p[i+3] == '_') {
             uint32_t j = i + 4;
+            if (j >= len) continue;
             if (p[j] == 0x08) j++;          /* NameOp */
-            if (p[j] != 0x12) continue;     /* PackageOp */
+            if (j >= len || p[j] != 0x12) continue; /* PackageOp */
             j++;
             /* 跳过 PkgLength(1~4 字节,首字节高 2 位表示后续字节数) */
+            if (j >= len) continue;
             uint8_t pkg_len = p[j];
-            j += 1 + (pkg_len >> 6);
-            if (p[j] != 0x02) continue;     /* NumElements = 2 */
+            uint32_t pkg_bytes = 1 + (pkg_len >> 6);
+            if (pkg_bytes > len - j) continue;
+            j += pkg_bytes;
+            if (j >= len || p[j] != 0x02) continue; /* NumElements = 2 */
             j++;
+            if (j >= len) continue;
             if (p[j] == 0x0A) j++;          /* BytePrefix */
             else if (p[j] == 0x0B) j += 2;  /* WordPrefix */
-            if (p[j] <= 7) return (uint16_t)p[j];
+            if (j < len && p[j] <= 7) return (uint16_t)p[j];
         }
     }
     return 0;
@@ -53,11 +59,13 @@ static void acpi_init_poweroff(uint64_t rsdp_addr, uint64_t acpi1_rsdp)
     const acpi_fadt_t *f = (const acpi_fadt_t *)acpi_find_table(rsdp_addr, "FACP");
     if (!f && acpi1_rsdp != rsdp_addr)
         f = (const acpi_fadt_t *)acpi_find_table(acpi1_rsdp, "FACP");
-    if (!f || f->header.length < 56) return;
+    if (!f || f->header.length < __builtin_offsetof(acpi_fadt_t, pm1a_cnt_blk) +
+              sizeof(f->pm1a_cnt_blk)) return;
 
     uint64_t dsdt = f->dsdt;
     if (f->header.length >= sizeof(acpi_fadt_t) && f->x_dsdt)
         dsdt = f->x_dsdt;
+    if (dsdt > 0xFFFFFFFFULL) dsdt = 0;
     g_slp_typ_s5 = acpi_find_s5_type(dsdt);
 
     /* 若芯片组仍处于 Legacy 模式(SCI_EN=0),记录 SMI_CMD/ACPI_ENABLE 供关机前切换 */
@@ -70,7 +78,7 @@ static void acpi_init_poweroff(uint64_t rsdp_addr, uint64_t acpi1_rsdp)
         f->x_pm1a_cnt_blk[0] == 1 /* System I/O */) {
         uint64_t addr;
         __builtin_memcpy(&addr, &f->x_pm1a_cnt_blk[4], sizeof(addr));
-        if (addr) {
+        if (addr && addr <= 0xFFFFULL) {
             g_pm1a_cnt_blk  = addr;
             g_pm1_cnt_bytes = (uint8_t)(f->x_pm1a_cnt_blk[1] / 8);
             if (f->x_pm1b_cnt_blk[0] == 1)
@@ -127,7 +135,8 @@ typedef struct {
 
 extern void isr_syscall(void);
 
-static void syscall_set_gate(uint8_t vec, void (*handler)(void))
+static void syscall_set_gate(const kernel_params_t *params,
+                             uint8_t vec, void (*handler)(void))
 {
     struct {
         uint16_t limit;
@@ -141,7 +150,8 @@ static void syscall_set_gate(uint8_t vec, void (*handler)(void))
 
     idt = (syscall_idt_gate_t *)idtr.base;
     idt[vec].offset_lo  = (uint16_t)(addr & 0xFFFF);
-    idt[vec].selector   = 0x38;         /* Setup 追加的内核 64 位代码段 */
+    idt[vec].selector   = (params && params->kernel_cs) ?
+                          params->kernel_cs : 0x38;
     idt[vec].ist        = 0;
     idt[vec].attr       = 0xEE;         /* P=1, DPL=3, Type=14(中断门)  */
     idt[vec].offset_mid = (uint16_t)((addr >> 16) & 0xFFFF);
@@ -156,6 +166,8 @@ static uint64_t sys_write(uint64_t dst, uint64_t src, uint64_t len)
         return io_console_write((const void *)src, len);
     }
     if (!dst || !src) return 0;
+    if (len > ~(uint64_t)0 - dst || len > ~(uint64_t)0 - src)
+        return 0;
 
     uint64_t written = len;
     if (len > 0) {
@@ -192,7 +204,16 @@ typedef struct {
     uint64_t pages;
 } page_alloc_t;
 
+typedef struct {
+    uint64_t *pde;
+    uint64_t  old_pde;
+    uint64_t  pt_phys;
+} split_record_t;
+
 static page_alloc_t g_allocs[MAX_ALLOCATIONS];
+#define MAX_SPLITS 2048       /* 4GB / 2MB, page tables are split per 2MB span */
+static split_record_t g_split_records[MAX_SPLITS];
+static uint64_t       g_split_count;
 
 static uint64_t read_cr3(void)
 {
@@ -211,7 +232,7 @@ static uint64_t alloc_table_page(void)
 }
 
 /* 将虚拟地址 va 所在的 2MB 大页拆分为 4KB 页表,返回对应的 4KB PTE 指针 */
-static uint64_t *split_large_page(uint64_t va)
+static uint64_t *split_large_page(uint64_t va, split_record_t *record)
 {
     uint64_t *pml4 = (uint64_t *)(uintptr_t)(read_cr3() & PTE_ADDR_MASK);
     uint64_t  pml4e = pml4[(va >> 39) & 0x1FF];
@@ -242,6 +263,11 @@ static uint64_t *split_large_page(uint64_t va)
         pt[i] = (base + i * 4096ULL) | attr;
     }
     pd[idx] = pt_phys | PTE_PRESENT | PTE_RW;
+    if (record) {
+        record->pde     = &pd[idx];
+        record->old_pde = pde;
+        record->pt_phys = pt_phys;
+    }
     return &pt[(va >> 12) & 0x1FF];
 }
 
@@ -276,17 +302,49 @@ static uint64_t sys_malloc(uint64_t size, uint64_t prot)
     if (prot & PROT_WRITE) pte_flags |= PTE_RW;
     if (!(prot & PROT_EXEC)) pte_flags |= PTE_NX;
 
+    g_split_count = 0;
+    uint64_t mapped = 0;
     for (uint64_t i = 0; i < pages; i++) {
         uint64_t va = phys + i * 4096ULL;
-        uint64_t *pte = split_large_page(va);
-        if (!pte) return 0;
+        split_record_t split = { 0 };
+        uint64_t *pte = split_large_page(va, &split);
+        if (!pte) goto rollback;
+        if (split.pt_phys) {
+            if (g_split_count >= MAX_SPLITS) {
+                *split.pde = split.old_pde;
+                mm_free_pages(split.pt_phys, 1);
+                goto rollback;
+            }
+            g_split_records[g_split_count++] = split;
+        }
         *pte = (va & PTE_ADDR_MASK) | pte_flags;
         __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
+        mapped++;
     }
 
     g_allocs[slot].start = phys;
     g_allocs[slot].pages = pages;
     return phys;
+
+rollback:
+    for (uint64_t i = 0; i < mapped; i++) {
+        uint64_t va = phys + i * 4096ULL;
+        uint64_t *pte = split_large_page(va, NULL);
+        if (pte) {
+            *pte = 0;
+            __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
+        }
+    }
+    for (uint64_t i = g_split_count; i > 0; i--) {
+        split_record_t *split = &g_split_records[i - 1];
+        *split->pde = split->old_pde;
+        mm_free_pages(split->pt_phys, 1);
+    }
+    uint64_t cr3 = read_cr3();
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    g_split_count = 0;
+    mm_free_pages(phys, (size_t)pages);
+    return 0;
 }
 
 static uint64_t sys_free(uint64_t addr)
@@ -307,7 +365,7 @@ static uint64_t sys_free(uint64_t addr)
 
     for (uint64_t i = 0; i < pages; i++) {
         uint64_t va = addr + i * 4096ULL;
-        uint64_t *pte = split_large_page(va);
+        uint64_t *pte = split_large_page(va, NULL);
         if (pte) {
             *pte = 0;                                   /* Present=0,触发访问时 #PF */
             __asm__ volatile ("invlpg (%0)" : : "r"(va) : "memory");
@@ -339,6 +397,6 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
 void syscall_init(const kernel_params_t *params)
 {
     for (uint64_t i = 0; i < MAX_ALLOCATIONS; i++) g_allocs[i].pages = 0;
-    syscall_set_gate(SYSCALL_VECTOR, isr_syscall);
+    syscall_set_gate(params, SYSCALL_VECTOR, isr_syscall);
     acpi_init_poweroff(params ? params->rsdp : 0, params ? params->acpi1_rsdp : 0);
 }

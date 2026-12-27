@@ -60,6 +60,7 @@ void kmain(kernel_params_t *params)
     kprintf("MMap  = %lu entries, RAM = %lu MB\n",
             params->mmap_entries, params->usable_ram_bytes >> 20);
     kprintf("RSDP  = %lx\n", params->rsdp);
+    kprintf("Kernel= [%lx, %lx)\n", params->kernel_start, params->kernel_end);
 
     /* ==================== 3. kmalloc / kfree 测试 ==================== */
     mm_init(params);
@@ -70,8 +71,11 @@ void kmain(kernel_params_t *params)
              (((uintptr_t)p1 & 15) == 0) &&
              (((uintptr_t)p2 & 15) == 0);
 
-    for (int i = 0; i < 100; i++) ((UINT8 *)p1)[i] = (UINT8)(i * 7);
-    for (int i = 0; i < 100; i++) if (((UINT8 *)p1)[i] != (UINT8)(i * 7)) ok = 0;
+    if (p1) {
+        for (int i = 0; i < 100; i++) ((UINT8 *)p1)[i] = (UINT8)(i * 7);
+        for (int i = 0; i < 100; i++)
+            if (((UINT8 *)p1)[i] != (UINT8)(i * 7)) ok = 0;
+    }
 
     kfree(p2);          /* 释放中间块,供后续分配复用 */
     void *p4 = kmalloc(1024);
@@ -110,6 +114,7 @@ void kmain(kernel_params_t *params)
           "d"((uint64_t)(sizeof(sys_src) - 1))
         : "memory"
     );
+    if (written >= sizeof(sys_dst)) written = sizeof(sys_dst) - 1;
     sys_dst[written] = '\0';
     kprintf("syscall write: ret=%lu, dst=\"%s\"\n", written, sys_dst);
 

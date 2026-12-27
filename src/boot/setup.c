@@ -133,7 +133,10 @@ static UINT64 *alloc_zero_pages_below4g(EFI_MEMORY_TYPE type, UINTN pages)
 }
 
 /* ==================== 1. 读取并加载 kernel.elf ==================== */
-static EFI_STATUS load_kernel_elf(EFI_HANDLE ImageHandle, UINT64 *entry_out)
+static EFI_STATUS load_kernel_elf(EFI_HANDLE ImageHandle,
+                                  UINT64 *entry_out,
+                                  UINT64 *kernel_start_out,
+                                  UINT64 *kernel_end_out)
 {
     EFI_STATUS               s;
     EFI_LOADED_IMAGE        *li;
@@ -146,7 +149,8 @@ static EFI_STATUS load_kernel_elf(EFI_HANDLE ImageHandle, UINT64 *entry_out)
     UINT8                   *buf = NULL;
     Elf64_Ehdr              *eh;
     Elf64_Phdr              *ph;
-    UINT64                   i, segs_end = 0;
+    UINT64                   i, segs_start = ~(UINT64)0, segs_end = 0;
+    UINT64                   load_count = 0;
 
     s = uefi_call_wrapper(BS->HandleProtocol, 3,
                           ImageHandle, &LoadedImageProtocol, (VOID **)&li);
@@ -200,7 +204,9 @@ static EFI_STATUS load_kernel_elf(EFI_HANDLE ImageHandle, UINT64 *entry_out)
         s = EFI_UNSUPPORTED;
         goto out;
     }
-    if (eh->e_phoff + (UINT64)eh->e_phnum * sizeof(Elf64_Phdr) > read_size) {
+    if (eh->e_phentsize != sizeof(Elf64_Phdr) ||
+        eh->e_phoff > read_size ||
+        eh->e_phnum > (read_size - eh->e_phoff) / sizeof(Elf64_Phdr)) {
         Print(L"[!] corrupt program header table\n");
         s = EFI_LOAD_ERROR;
         goto out;
@@ -210,15 +216,20 @@ static EFI_STATUS load_kernel_elf(EFI_HANDLE ImageHandle, UINT64 *entry_out)
     for (i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != 1) continue;      /* 只关心 PT_LOAD */
         if (ph[i].p_paddr == 0 || ph[i].p_paddr >= IDENTITY_MAP_LIMIT ||
+            ph[i].p_memsz == 0 || ph[i].p_memsz > IDENTITY_MAP_LIMIT - ph[i].p_paddr ||
             ph[i].p_filesz > ph[i].p_memsz ||
-            ph[i].p_offset + ph[i].p_filesz > read_size) {
+            ph[i].p_offset > read_size ||
+            ph[i].p_filesz > read_size - ph[i].p_offset) {
             Print(L"[!] bad PT_LOAD paddr=0x%lx filesz=%lu memsz=%lu\n",
                   ph[i].p_paddr, ph[i].p_filesz, ph[i].p_memsz);
             s = EFI_UNSUPPORTED;
             goto out;
         }
+        if (ph[i].p_paddr < segs_start)
+            segs_start = ph[i].p_paddr;
         if (ph[i].p_paddr + ph[i].p_memsz > segs_end)
             segs_end = ph[i].p_paddr + ph[i].p_memsz;
+        load_count++;
 
         CopyMem((VOID *)ph[i].p_paddr,
                 buf + ph[i].p_offset, ph[i].p_filesz);
@@ -227,9 +238,16 @@ static EFI_STATUS load_kernel_elf(EFI_HANDLE ImageHandle, UINT64 *entry_out)
                     ph[i].p_memsz - ph[i].p_filesz);
         }
     }
+    if (load_count == 0 || eh->e_entry < segs_start || eh->e_entry >= segs_end) {
+        Print(L"[!] ELF has no valid PT_LOAD entry range\n");
+        s = EFI_LOAD_ERROR;
+        goto out;
+    }
     *entry_out = eh->e_entry;
+    *kernel_start_out = segs_start;
+    *kernel_end_out = segs_end;
     Print(L"[*] ELF segments @ [0x%lx, 0x%lx)\n",
-          ph[0].p_paddr, segs_end);
+          segs_start, segs_end);
     s = EFI_SUCCESS;
 
 out:
@@ -299,6 +317,7 @@ static EFI_STATUS exit_boot_services(EFI_HANDLE ImageHandle,
     UINTN      i, mmap_size;
     EFI_MEMORY_DESCRIPTOR *md;
     UINT64     usable = 0;
+    UINTN      mmap_capacity;
 
     mmap_size = 0;
     s = uefi_call_wrapper(BS->GetMemoryMap, 5,
@@ -311,13 +330,13 @@ static EFI_STATUS exit_boot_services(EFI_HANDLE ImageHandle,
     UINT64 *mmap_buf = alloc_zero_pages_below4g(EfiLoaderData, mmap_pages);
     if (!mmap_buf) return EFI_OUT_OF_RESOURCES;
     kp->mmap_phys = (UINT64)mmap_buf;
-    mmap_size = mmap_pages * PAGE_SIZE;
+    mmap_capacity = mmap_pages * PAGE_SIZE;
 
     /* 注意:此后不能再有会改动内存布局的 Boot Service 调用。
      * 若 ExitBootServices 因 key 失效失败,只能在既有缓冲区内重取图,
      * 绝不能再 Allocate/Free */
     for (i = 0; i < 8; i++) {
-        kp->mmap_size = mmap_size;
+        kp->mmap_size = mmap_capacity;
         s = uefi_call_wrapper(BS->GetMemoryMap, 5,
                               &kp->mmap_size, (VOID *)kp->mmap_phys,
                               &kp->mmap_key, &kp->mmap_desc_size,
@@ -345,7 +364,8 @@ static EFI_STATUS exit_boot_services(EFI_HANDLE ImageHandle,
             Print(L"[!] ExitBootServices failed: 0x%lx\n", s);
             return s;
         }
-        mmap_size = kp->mmap_size;
+        /* ExitBootServices 失败只说明 key 过期。保留完整缓冲区容量，
+         * 不能把 GetMemoryMap 返回的实际字节数当成下一次容量。 */
     }
     return EFI_ABORTED;
 }
@@ -358,7 +378,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     boot_info_t      *bi;
     kernel_params_t  *kp;
     page_tables_t    *pt;
-    UINT64            entry = 0, stack_top = 0;
+    UINT64            entry = 0, kernel_start = 0, kernel_end = 0;
+    UINT64            stack_top = 0;
     kernel_entry_t    kernel_main;
     tss_t            *tss;
 
@@ -385,9 +406,11 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     kp->magic = KERNEL_PARAMS_MAGIC;
 
     /* 3. 加载 kernel.elf */
-    s = load_kernel_elf(ImageHandle, &entry);
+    s = load_kernel_elf(ImageHandle, &entry, &kernel_start, &kernel_end);
     if (EFI_ERROR(s)) return s;
     kp->kernel_entry = entry;
+    kp->kernel_start = kernel_start;
+    kp->kernel_end   = kernel_end;
     Print(L"[*] kernel.elf loaded, entry=0x%lx\n", entry);
 
     /* 4. 分配 GDT 用的内核栈、TSS、页表容器 */
@@ -427,7 +450,12 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 
     /* 继承固件 IDT 全部门描述符,建立 Setup 自有 IDT */
     __asm__ volatile ("sidt %0" : "=m"(old_idtr));
-    CopyMem(idt, (VOID *)old_idtr.base, sizeof(idt));
+    if (old_idtr.limit + 1 > sizeof(idt)) {
+        Print(L"[!] firmware IDT too large (%u bytes)\n", old_idtr.limit + 1);
+        return EFI_UNSUPPORTED;
+    }
+    ZeroMem(idt, sizeof(idt));
+    CopyMem(idt, (VOID *)old_idtr.base, old_idtr.limit + 1);
     idtr.limit = sizeof(idt) - 1;
     idtr.base  = (UINT64)idt;
 
@@ -439,7 +467,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         (UINT64)tss >= IDENTITY_MAP_LIMIT ||
         stack_top >= IDENTITY_MAP_LIMIT ||
         (UINT64)kp >= IDENTITY_MAP_LIMIT ||
-        (UINT64)pt->pml4 >= IDENTITY_MAP_LIMIT) {
+        (UINT64)pt >= IDENTITY_MAP_LIMIT) {
         Print(L"[!] object above 4GB identity limit!\n");
         return EFI_UNSUPPORTED;
     }
@@ -452,6 +480,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     kp->idt_base         = idtr.base;
     kp->idt_limit        = idtr.limit;
     kp->tss_selector     = tss_sel;
+    kp->kernel_cs        = (UINT16)(idx * 8);
     kp->kernel_stack_top = stack_top;
     kp->pml4_phys        = (UINT64)pt->pml4;
     kp->rsdp             = bi->rsdp;
@@ -463,10 +492,17 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     kp->fb_pitch         = bi->fb_pitch;
     kp->fb_bpp           = bi->fb_bpp;
 
-    /* 最后一条 UEFI 打印放在 CR3 切换之前(避免跨页表切换的意外) */
+    /* 所有固件调用必须在切换 CR3 前完成。ExitBootServices 成功后不再调用
+     * Print/GetMemoryMap 等 UEFI 服务，避免新页表或新栈遗漏映射。 */
     Print(L"[*] GDT @0x%lx, IDT @0x%lx, TSS=%04x, RSP0=0x%lx\n",
           kp->gdt_base, kp->idt_base, kp->tss_selector, kp->kernel_stack_top);
     Print(L"[*] switching CR3 -> 0x%lx\n", kp->pml4_phys);
+
+    s = exit_boot_services(ImageHandle, kp);
+    if (EFI_ERROR(s)) {
+        Print(L"[!] exit_boot_services failed: 0x%lx\n", s);
+        return s;
+    }
 
     /* 安装 GDT → TSS → IDT,并切换 CR3。
      * 注意:不在 Setup 里重装 ds/es/ss —— UEFI 固件的异常/返回路径
@@ -475,16 +511,8 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     __asm__ volatile ("ltr %0" : : "r"(tss_sel));
     __asm__ volatile ("lidt %0" : : "m"(idtr) : "memory");
     __asm__ volatile ("mov %0, %%cr3" : : "r"(pt->pml4) : "memory");
-    Print(L"[*] GDT/TSS/IDT/CR3 installed\n");
 
-    /* 5. 重取最终内存图 + ExitBootServices */
-    s = exit_boot_services(ImageHandle, kp);
-    if (EFI_ERROR(s)) {
-        Print(L"[!] exit_boot_services failed: 0x%lx\n", s);
-        return s;
-    }
-
-    /* 6. 新世界:UEFI Boot Services 已关闭,切到内核栈并跳内核入口 */
+    /* 新世界:UEFI Boot Services 已关闭,切到内核栈并跳内核入口 */
     kernel_main = (kernel_entry_t)kp->kernel_entry;
     __asm__ volatile (
         "mov %0, %%rsp\n\t"

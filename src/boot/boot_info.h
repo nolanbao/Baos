@@ -97,6 +97,7 @@ typedef struct {
     UINT64  idt_base;
     UINT16  idt_limit;
     UINT16  tss_selector;               /* 继承固件 GDT 后追加的 TSS 选择子 */
+    UINT16  kernel_cs;                  /* 追加的内核 64 位代码段选择子 */
     UINT64  kernel_stack_top;           /* 内核 TSS.rsp0 / 入口初始栈   */
 
     /* ---- 分页 ---- */
@@ -123,6 +124,8 @@ typedef struct {
 
     /* ---- 内核映像 ---- */
     UINT64  kernel_entry;               /* 虚拟地址(= 物理地址,恒等映射)*/
+    UINT64  kernel_start;               /* ELF PT_LOAD 覆盖的物理起点      */
+    UINT64  kernel_end;                 /* ELF PT_LOAD 覆盖的物理终点(不含) */
 } kernel_params_t;
 
 /* 内核入口:SysV ABI,参数在 RDI 中;要求内核在 16 字节对齐栈上运行 */

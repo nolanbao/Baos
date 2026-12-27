@@ -31,7 +31,7 @@ typedef struct {
 } efi_mem_desc_t;
 
 /* 4GB 恒等映射内的空闲物理区间,始终按 start 升序且无相邻重叠 */
-#define MM_MAX_REGIONS  64
+#define MM_MAX_REGIONS  256
 typedef struct {
     UINT64 start;
     UINT64 end;             /* 空闲区间右端(不含) */
@@ -40,9 +40,54 @@ typedef struct {
 static mm_region_t            g_regions[MM_MAX_REGIONS];
 static UINT64                 g_region_count;
 
+static void mm_sort_regions(void)
+{
+    for (UINT64 i = 1; i < g_region_count; i++) {
+        mm_region_t key = g_regions[i];
+        UINT64 j = i;
+        while (j > 0 && g_regions[j - 1].start > key.start) {
+            g_regions[j] = g_regions[j - 1];
+            j--;
+        }
+        g_regions[j] = key;
+    }
+}
+
+/* 从空闲区间表中扣除一段已被启动阶段占用的物理地址。 */
+static void mm_reserve_range(UINT64 start, UINT64 end)
+{
+    if (start >= end || g_region_count == 0) return;
+    start &= ~4095ULL;
+    if (end > IDENTITY_MAP_LIMIT) end = IDENTITY_MAP_LIMIT;
+    if (end > ~(UINT64)0 - 4095ULL)
+        end = ~(UINT64)0;
+    else
+        end = (end + 4095ULL) & ~4095ULL;
+
+    mm_region_t kept[MM_MAX_REGIONS];
+    UINT64 kept_count = 0;
+    for (UINT64 i = 0; i < g_region_count; i++) {
+        mm_region_t r = g_regions[i];
+        if (r.end <= start || r.start >= end) {
+            if (kept_count < MM_MAX_REGIONS) kept[kept_count++] = r;
+            continue;
+        }
+        if (r.start < start && kept_count < MM_MAX_REGIONS)
+            kept[kept_count++] = (mm_region_t){ r.start, start };
+        if (r.end > end && kept_count < MM_MAX_REGIONS)
+            kept[kept_count++] = (mm_region_t){ end, r.end };
+    }
+    for (UINT64 i = 0; i < kept_count; i++) g_regions[i] = kept[i];
+    g_region_count = kept_count;
+}
+
 void mm_init(const kernel_params_t *params)
 {
     g_region_count  = 0;
+
+    if (!params || !params->mmap_phys ||
+        params->mmap_desc_size < sizeof(efi_mem_desc_t))
+        return;
 
     /* 登记 4GB 恒等映射内的空闲段,供 syscall 2 从高端向下分配物理页 */
     for (UINT64 i = 0; i < params->mmap_entries && g_region_count < MM_MAX_REGIONS; i++) {
@@ -52,6 +97,8 @@ void mm_init(const kernel_params_t *params)
             continue;
 
         UINT64 start = md->phys_start;
+        if (md->num_pages > (~(UINT64)0 - md->phys_start) / 4096ULL)
+            continue;
         UINT64 end   = md->phys_start + md->num_pages * 4096ULL;
         if (start >= IDENTITY_MAP_LIMIT) continue;
         if (end > IDENTITY_MAP_LIMIT) end = IDENTITY_MAP_LIMIT;
@@ -61,6 +108,10 @@ void mm_init(const kernel_params_t *params)
         g_regions[g_region_count].end   = end;
         g_region_count++;
     }
+
+    mm_sort_regions();
+    if (params->kernel_start < params->kernel_end)
+        mm_reserve_range(params->kernel_start, params->kernel_end);
 }
 
 /* 释放一段连续物理页:插入升序空闲区间表,并合并前后相邻区间 */

@@ -63,7 +63,9 @@ typedef struct __attribute__((packed)) {
 
 static volatile uint64_t g_ticks;
 static uint64_t          g_tsc_hz;
+static uint64_t          g_tsc_base;
 static int               g_apic_mode;
+static uint64_t          g_lapic_base;
 static idt_gate_t       *g_idt;
 
 /* entry.S 中定义的中断入口桩 */
@@ -71,6 +73,7 @@ extern void isr_irq0(void);
 extern void isr_irq1(void);
 extern void isr_default(void);
 extern void isr_lapic_timer(void);
+extern void (*isr_exception_table[])(void);
 
 static void lapic_timer_stop(void);
 
@@ -104,15 +107,17 @@ static void cpuid(uint32_t leaf, uint32_t *eax, uint32_t *ebx, uint32_t *ecx, ui
 static void apic_init(void)
 {
     uint32_t eax, ebx, ecx, edx;
+    uint64_t apic_base = rdmsr(MSR_IA32_APIC_BASE);
+    g_lapic_base = apic_base & 0xFFFFF000ULL;
     cpuid(1, &eax, &ebx, &ecx, &edx);
     if (ecx & (1U << 21)) {                 /* CPUID.01h:ECX[21] = x2APIC */
-        wrmsr(MSR_IA32_APIC_BASE, rdmsr(MSR_IA32_APIC_BASE) | APIC_BASE_ENABLE | APIC_BASE_X2APIC);
+        wrmsr(MSR_IA32_APIC_BASE, apic_base | APIC_BASE_ENABLE | APIC_BASE_X2APIC);
         wrmsr(MSR_IA32_X2APIC_SIVR, LAPIC_SPURIOUS_VEC | LAPIC_SVR_ENABLE);
         g_apic_mode = 2;
     } else if (edx & (1U << 9)) {           /* CPUID.01h:EDX[9] = xAPIC */
-        volatile uint32_t *lapic_svr = (volatile uint32_t *)(uintptr_t)0xFEE000F0ULL;
-        uint64_t base = rdmsr(MSR_IA32_APIC_BASE);
-        wrmsr(MSR_IA32_APIC_BASE, base | APIC_BASE_ENABLE);
+        wrmsr(MSR_IA32_APIC_BASE, apic_base | APIC_BASE_ENABLE);
+        g_lapic_base = (apic_base | APIC_BASE_ENABLE) & 0xFFFFF000ULL;
+        volatile uint32_t *lapic_svr = (volatile uint32_t *)(uintptr_t)(g_lapic_base + 0xF0);
         *lapic_svr = LAPIC_SPURIOUS_VEC | LAPIC_SVR_ENABLE;
         g_apic_mode = 1;
     }
@@ -150,6 +155,9 @@ static void idt_set_gate(uint8_t vec, uint16_t cs_sel, void (*handler)(void), ui
 /* 在继承后的 GDT 中定位 64 位内核代码段(0x00AF9A000000FFFF) */
 static uint16_t find_kernel_cs(const kernel_params_t *params)
 {
+    if (params && params->kernel_cs &&
+        params->kernel_cs <= params->gdt_limit)
+        return params->kernel_cs;
     const uint64_t *gdt = (const uint64_t *)(uintptr_t)params->gdt_base;
     for (uint32_t i = 1; i <= (params->gdt_limit / 8); i++) {
         if (gdt[i] == 0x00AF9A000000FFFFULL)
@@ -172,11 +180,11 @@ static void pic_remap(void)
     outb(0xFF, PIC1_DATA);
     outb(0xFF, PIC2_DATA);
 
-    /* Q35 平台上 8259 PIC 的 INT 输出接在 IOAPIC pin 0:
-     * 设为电平触发(Level)、Fixed、向量 0x20、物理目标 CPU0 并解除屏蔽。
-     * 电平触发可保证 8259 INT 持续为高时中断持续投递,不会丢失边沿。 */
+    /* Q35 平台上 8259 PIC 的 INT 输出接在 IOAPIC pin 0。使用 Fixed、
+     * Level、向量 0x20、物理目标 CPU0。bit15 是 Level Trigger，bit14
+     * 是 Remote IRR，不能把 bit14 当作触发模式写入。 */
     IOAPIC_IOREGSEL = 0x10;
-    IOAPIC_IOWIN    = 0x00004020;
+    IOAPIC_IOWIN    = 0x00008020;
     IOAPIC_IOREGSEL = 0x11;
     IOAPIC_IOWIN    = 0x00000000;
 
@@ -189,7 +197,7 @@ static void lapic_eoi(void)
     if (g_apic_mode == 2) {
         wrmsr(0x80B, 0);
     } else if (g_apic_mode == 1) {
-        *(volatile uint32_t *)(uintptr_t)0xFEE000B0ULL = 0;
+        *(volatile uint32_t *)(uintptr_t)(g_lapic_base + 0xB0) = 0;
     }
 }
 
@@ -204,9 +212,9 @@ static void lapic_timer_stop(void)
     if (g_apic_mode == 2) {
         wrmsr(MSR_IA32_X2APIC_LVTT, LAPIC_TIMER_VECTOR | LAPIC_LVT_MASKED);
     } else if (g_apic_mode == 1) {
-        volatile uint32_t *lvtt = (volatile uint32_t *)(uintptr_t)0xFEE00320ULL;
+        volatile uint32_t *lvtt = (volatile uint32_t *)(uintptr_t)(g_lapic_base + 0x320);
         *lvtt = LAPIC_TIMER_VECTOR | LAPIC_LVT_MASKED;
-        *(volatile uint32_t *)(uintptr_t)0xFEE00380ULL = 0; /* Initial Count = 0 */
+        *(volatile uint32_t *)(uintptr_t)(g_lapic_base + 0x380) = 0; /* Initial Count = 0 */
     }
 }
 
@@ -263,9 +271,10 @@ void timer_init(const kernel_params_t *params)
     if (!g_idt) g_idt = (idt_gate_t *)(uintptr_t)params->idt_base;
     uint16_t cs = find_kernel_cs(params);
 
-    /* 安装默认异常兜底与 IRQ0/IRQ1 中断门(使用中断门,进入时硬件自动清 IF) */
+    /* 为每个 CPU 异常安装对应桩。错误码异常必须在 iretq 前丢弃错误码，
+     * 不能让所有异常共用一个默认桩。 */
     for (int v = 0; v < 32; v++)
-        idt_set_gate((uint8_t)v, cs, isr_default, 0x8E);
+        idt_set_gate((uint8_t)v, cs, isr_exception_table[v], 0x8E);
     idt_set_gate(IRQ_PIT, cs, isr_irq0, 0x8E);
     idt_set_gate(IRQ_KEYBOARD, cs, isr_irq1, 0x8E);
     idt_set_gate(LAPIC_TIMER_VECTOR, cs, isr_lapic_timer, 0x8E);
@@ -285,6 +294,7 @@ void timer_init(const kernel_params_t *params)
     /* 用 ACPI PM Timer(或回退 PIT)校准 TSC 频率 */
     __asm__ volatile ("sti");
     g_tsc_hz = calibrate_tsc_hz(params);
+    g_tsc_base = rdtsc();
 }
 
 /* 由 entry.S 中断桩调用 */
@@ -293,9 +303,11 @@ void isr_dispatch(uint64_t vector)
     if (vector == IRQ_PIT) {
         g_ticks++;
         outb(PIC_EOI, PIC1_CMD);
+        if (g_apic_mode) lapic_eoi();
     } else if (vector == IRQ_KEYBOARD) {
         io_kbd_irq_handler();
         outb(PIC_EOI, PIC1_CMD);
+        if (g_apic_mode) lapic_eoi();
     } else if (vector < 32) {
         /* 未处理 CPU 异常:关中断并停机,避免在固件 IDT 中崩溃 */
         for (;;) __asm__ volatile ("cli; hlt");
@@ -321,6 +333,8 @@ uint64_t timer_uptime_us(void)
 {
     if (!g_tsc_hz) return g_ticks * (1000000ULL / PIT_HZ);
     uint64_t tsc = rdtsc();
+    if (tsc < g_tsc_base) return 0;
+    tsc -= g_tsc_base;
     /* 拆成 (tsc / hz) * 1e6 + (tsc % hz) * 1e6 / hz,避免 64 位乘法溢出 */
     return (tsc / g_tsc_hz) * 1000000ULL + ((tsc % g_tsc_hz) * 1000000ULL) / g_tsc_hz;
 }
@@ -340,9 +354,13 @@ void kusleep(uint64_t us)
 
     while ((int64_t)(timer_uptime_us() - target) < 0) {
         if (rflags & 0x200ULL) {
-            __asm__ volatile ("hlt");
+            __asm__ volatile ("sti; hlt");
         } else {
             __asm__ volatile ("pause");
         }
     }
+    if (rflags & 0x200ULL)
+        __asm__ volatile ("sti");
+    else
+        __asm__ volatile ("cli");
 }
